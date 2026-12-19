@@ -187,6 +187,10 @@ class DeepseekV41TextBridge(GPTBridge):
             raise NotImplementedError('DeepSeek-V4.1 text conversion requires one full model.')
         model = mg_models[0]
         if to_mcore:
+            # Float16Module casts buffers too. HF loading bypasses Core's state-dict hook,
+            # so restore FP32 before copying the released routing offsets into the model.
+            for layer in model.decoder.layers[1::2]:
+                layer.inner_layer.mlp.router._maintain_float32_expert_bias()
             yield from self._transfer(model, hf_state_dict, True)
             return
         if not self._source_model_dir:
