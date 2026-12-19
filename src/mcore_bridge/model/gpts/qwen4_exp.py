@@ -24,6 +24,7 @@ from typing import List, Optional
 
 from mcore_bridge.utils import get_env_args, get_logger
 from mcore_bridge.utils.megatron_utils import reconstruct_tensor_cp
+from mcore_bridge.utils.qwen4_exp_checkpoint import validate_ple_checkpoint
 
 from ..modules import (QSA_SPARSE_KERNEL_ENV, GatedDeltaNet, QSAIndexer, QSASparseCoreAttention,
                        Qwen4ExpTextGatedResidual, Qwen4ExpTextPLELayer, TransformerBlock, TransformerLayer,
@@ -79,6 +80,9 @@ class Qwen4ExpLayer(TransformerLayer):
     def _resolve_is_linear_attention(self, config):
         return config.linear_attention_freq[self.layer_number - 1]
 
+    def _apply_ple(self, hidden_states, input_ids, packed_seq_params):
+        return hidden_states + self.ple(hidden_states, input_ids, packed_seq_params)
+
     def forward(self, hidden_states: torch.Tensor, **kwargs):
         attention_mask = kwargs.get('attention_mask')
         packed_seq_params: PackedSeqParams = kwargs.get('packed_seq_params')
@@ -95,10 +99,10 @@ class Qwen4ExpLayer(TransformerLayer):
         if self.ple is not None:
             input_ids = kwargs.get('input_ids')
             assert input_ids is not None, 'PLE layers require input_ids in extra_block_kwargs'
-            hidden_states = hidden_states + self.ple(hidden_states, input_ids, packed_seq_params)
+            hidden_states = self._apply_ple(hidden_states, input_ids, packed_seq_params)
 
         # attention sub-block (mirrors transformers Qwen4ExpTextDecoderLayer.forward)
-        hidden_states, hyper_input, injection_weights = self.attn_hyper_connection(hidden_states)
+        hidden_states, hyper_input, logits = self.attn_hyper_connection(hidden_states, return_logits=True)
         qsa_selection, sparse = self._qsa_select(hidden_states, attn_kwargs, kwargs.get('position_ids'))
         if qsa_selection is not None:
             # sparse: int64 indices consumed by QSASparseCoreAttention; mask
@@ -108,16 +112,14 @@ class Qwen4ExpLayer(TransformerLayer):
         # sparse kernel reads the indices and ignores attn_mask_type.
         with self._patch_apply_rotary_pos_emb(), self._qsa_arbitrary_mask(qsa_selection is not None and not sparse):
             hidden_states, _ = self.self_attention(hidden_states=hidden_states, **attn_kwargs)
-        injection = hidden_states.unsqueeze(-2) * injection_weights.unsqueeze(-1)
-        hidden_states = hyper_input + injection.flatten(-2)
+        hidden_states = self.attn_hyper_connection.combine(hyper_input, hidden_states, logits)
 
         # mlp sub-block
-        hidden_states, hyper_input, injection_weights = self.mlp_hyper_connection(hidden_states)
+        hidden_states, hyper_input, logits = self.mlp_hyper_connection(hidden_states, return_logits=True)
         hidden_states = self.mlp(hidden_states)
         if isinstance(hidden_states, tuple):
             hidden_states = hidden_states[0]
-        injection = hidden_states.unsqueeze(-2) * injection_weights.unsqueeze(-1)
-        hidden_states = hyper_input + injection.flatten(-2)
+        hidden_states = self.mlp_hyper_connection.combine(hyper_input, hidden_states, logits)
         return hidden_states, None
 
     @contextmanager
@@ -355,6 +357,13 @@ class Qwen4ExpMultiTokenPredictionLayer(MultiTokenPredictionLayer):
 class Qwen4ExpBridge(Qwen3NextBridge):
     hf_mixer_prefix = 'model.'
     additional_dim0_keys = {'e_proj', 'h_proj'}
+
+    def load_weights(self, mg_models, hf_model_dir, peft_format=False, adapter_name='default', converter=None):
+        # Check the unmodified HF layout before the loader can overwrite the model's
+        # hash buffers or leave rows from a previous checkpoint in a partial table.
+        if not peft_format and converter is None and self.config.ple_layer_ids:
+            validate_ple_checkpoint(hf_model_dir, self.config, self.hf_layers_prefix, mg_models)
+        return super().load_weights(mg_models, hf_model_dir, peft_format, adapter_name, converter)
 
     def _save_missing_weights(self, saver, saved_keys, source_model_dir=None) -> None:
         # PLE export emits every shard. If it omits the scale, these are already

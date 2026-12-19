@@ -8,10 +8,12 @@ import torch.distributed as dist
 import torch.nn.functional as F
 import transformer_engine
 from dataclasses import dataclass
+from megatron.core import __version__ as core_version
 from megatron.core import mpu, parallel_state
 from megatron.core.models.common.embeddings.rotary_pos_embedding import RotaryEmbedding
 from megatron.core.tensor_parallel.layers import VocabParallelEmbedding
 from megatron.core.transformer.module import MegatronModule
+from packaging.version import Version
 from transformers.utils import is_torch_npu_available
 
 try:
@@ -1667,7 +1669,26 @@ class DeepseekV41Bridge(DeepseekV4Bridge):
         return hf_state_dict
 
 
-if _HYBRID_MODEL_AVAILABLE:
+_USE_BRIDGE_STACK = McoreCSA2Compressor is object and Version(core_version) >= Version('0.22.0a0')
+
+
+def text_model_config(hf_config):
+    """Resolve text-only DeepSeek on Core releases with Bridge-local CSA2."""
+    if _USE_BRIDGE_STACK:
+        from .deepseek_v41_text import text_config_fields
+        return text_config_fields(hf_config)
+
+
+if _USE_BRIDGE_STACK:
+    from .deepseek_v41_text import DeepseekV41TextBridge, DeepseekV41TextLoader
+    register_model(
+        ModelMeta(
+            ModelType.deepseek_v41,
+            ['deepseek_v41'],
+            bridge_cls=DeepseekV41TextBridge,
+            loader=DeepseekV41TextLoader,
+        ))
+elif _HYBRID_MODEL_AVAILABLE:
     register_model(
         ModelMeta(
             ModelType.deepseek_v41,

@@ -224,6 +224,11 @@ def test_gated_residual_equivalence():
             inj_d = 0.0
             if isinstance(out_a, tuple):
                 inj_d = (out_a[2].float() - ref_inj.float()).abs().max().item()
+                with torch.no_grad():
+                    mixed, residual, logits = m(x, return_logits=True)
+                    expected = x + (got.unsqueeze(-2) * out_a[2].unsqueeze(-1)).flatten(-2)
+                    assert torch.equal(mixed, got)
+                    assert torch.equal(m.combine(residual, mixed, logits), expected)
             finite = bool(torch.isfinite(got).all() and torch.isfinite(xa.grad).all())
             good = fwd_d <= _TOL and grad_d <= _TOL and inj_d <= _TOL and finite
             ok &= good
