@@ -363,7 +363,7 @@ class TransformerLayer(McoreTransformerLayer):
             mlp.set_layer_number(self.layer_number)
         return mlp
 
-    def forward(self, *args, **kwargs):
+    def forward(self, hidden_states, *args, **kwargs):
         """
         Perform a forward pass through the transformer layer.
 
@@ -377,7 +377,8 @@ class TransformerLayer(McoreTransformerLayer):
             kwargs['padding_mask'] = padding_mask
             mlp_kwargs['padding_mask'] = padding_mask
         with self._patch_apply_rotary_pos_emb():
-            hidden_states, context = self._forward_attention(*args, **kwargs)
+            # Core 0.22 requires the activation positionally even when the block passes it by name.
+            hidden_states, context = self._forward_attention(hidden_states, *args, **kwargs)
         # If padding_free is set, attention_mask does not exist.
         mlp_padding_free = self.config.mlp_padding_free and 'attention_mask' in kwargs
         mask = None
