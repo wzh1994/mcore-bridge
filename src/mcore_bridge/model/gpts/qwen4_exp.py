@@ -79,6 +79,9 @@ class Qwen4ExpLayer(TransformerLayer):
     def _resolve_is_linear_attention(self, config):
         return config.linear_attention_freq[self.layer_number - 1]
 
+    def _apply_ple(self, hidden_states, input_ids, packed_seq_params):
+        return hidden_states + self.ple(hidden_states, input_ids, packed_seq_params)
+
     def forward(self, hidden_states: torch.Tensor, **kwargs):
         attention_mask = kwargs.get('attention_mask')
         packed_seq_params: PackedSeqParams = kwargs.get('packed_seq_params')
@@ -95,10 +98,10 @@ class Qwen4ExpLayer(TransformerLayer):
         if self.ple is not None:
             input_ids = kwargs.get('input_ids')
             assert input_ids is not None, 'PLE layers require input_ids in extra_block_kwargs'
-            hidden_states = hidden_states + self.ple(hidden_states, input_ids, packed_seq_params)
+            hidden_states = self._apply_ple(hidden_states, input_ids, packed_seq_params)
 
         # attention sub-block (mirrors transformers Qwen4ExpTextDecoderLayer.forward)
-        hidden_states, hyper_input, injection_weights = self.attn_hyper_connection(hidden_states)
+        hidden_states, hyper_input, logits = self.attn_hyper_connection(hidden_states, return_logits=True)
         qsa_selection, sparse = self._qsa_select(hidden_states, attn_kwargs, kwargs.get('position_ids'))
         if qsa_selection is not None:
             # sparse: int64 indices consumed by QSASparseCoreAttention; mask
@@ -108,16 +111,14 @@ class Qwen4ExpLayer(TransformerLayer):
         # sparse kernel reads the indices and ignores attn_mask_type.
         with self._patch_apply_rotary_pos_emb(), self._qsa_arbitrary_mask(qsa_selection is not None and not sparse):
             hidden_states, _ = self.self_attention(hidden_states=hidden_states, **attn_kwargs)
-        injection = hidden_states.unsqueeze(-2) * injection_weights.unsqueeze(-1)
-        hidden_states = hyper_input + injection.flatten(-2)
+        hidden_states = self.attn_hyper_connection.combine(hyper_input, hidden_states, logits)
 
         # mlp sub-block
-        hidden_states, hyper_input, injection_weights = self.mlp_hyper_connection(hidden_states)
+        hidden_states, hyper_input, logits = self.mlp_hyper_connection(hidden_states, return_logits=True)
         hidden_states = self.mlp(hidden_states)
         if isinstance(hidden_states, tuple):
             hidden_states = hidden_states[0]
-        injection = hidden_states.unsqueeze(-2) * injection_weights.unsqueeze(-1)
-        hidden_states = hyper_input + injection.flatten(-2)
+        hidden_states = self.mlp_hyper_connection.combine(hyper_input, hidden_states, logits)
         return hidden_states, None
 
     @contextmanager

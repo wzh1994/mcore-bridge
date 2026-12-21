@@ -82,7 +82,7 @@ class Qwen4ExpTextGatedResidual(nn.Module):
         for param in self.parameters():
             param.sequence_parallel = config.sequence_parallel
 
-    def forward(self, hyper_input: torch.Tensor) -> Tuple[torch.Tensor, ...]:
+    def forward(self, hyper_input: torch.Tensor, *, return_logits: bool = False) -> Tuple[torch.Tensor, ...]:
         # Mirrors transformers `Qwen4ExpTextGatedResidual.forward` line by line.
         if hyper_input.shape[-1] != self.hc_count * self.hidden_size:
             raise ValueError(f'Expected {self.hc_count * self.hidden_size} hyper-connection features, '
@@ -95,5 +95,13 @@ class Qwen4ExpTextGatedResidual(nn.Module):
         mixed_input = _mix_and_reduce(input_mix_weight, hyper_input_normed, self.hc_count, self.hidden_size)
         if self.block_inject_weight is None:
             return mixed_input
-        injection_weights = 2 * torch.sigmoid(self.block_inject_weight(hyper_input_normed)[0] / self.hc_count)
-        return mixed_input, hyper_input, injection_weights
+        logits = self.block_inject_weight(hyper_input_normed)[0]
+        return mixed_input, hyper_input, logits if return_logits else self._injection_weights(logits)
+
+    def _injection_weights(self, logits):
+        return 2 * torch.sigmoid(logits / self.hc_count)
+
+    def combine(self, residual, block_output, logits):
+        """Keep the injection logits available for fused residual kernels."""
+        injection = block_output.unsqueeze(-2) * self._injection_weights(logits).unsqueeze(-1)
+        return residual + injection.flatten(-2)
