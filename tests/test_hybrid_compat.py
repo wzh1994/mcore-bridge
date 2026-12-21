@@ -20,7 +20,19 @@ def _isolate_te_attention_backend(monkeypatch):
 
 
 def _config(name):
-    if name == 'qwen3_5':
+    if name == 'qwen3':
+        hf = AutoConfig.for_model(
+            'qwen3',
+            vocab_size=128,
+            hidden_size=256,
+            intermediate_size=512,
+            num_hidden_layers=2,
+            num_attention_heads=4,
+            num_key_value_heads=2,
+            head_dim=64,
+        )
+        values = hf_to_mcore_config(hf)
+    elif name == 'qwen3_5':
         from transformers import Qwen3_5Config
         hf = Qwen3_5Config(
             text_config={
@@ -114,7 +126,7 @@ def _config(name):
     return ModelConfig(**values)
 
 
-@pytest.mark.parametrize('name', ['qwen3_5', 'deepseek_v4', 'nemotron_h'])
+@pytest.mark.parametrize('name', ['qwen3', 'qwen3_5', 'deepseek_v4', 'nemotron_h'])
 def test_other_model_forward_backward(name):
     from megatron.core.transformer.module import Float16Module
     from megatron.core.utils import get_attr_wrapped_model
@@ -127,7 +139,7 @@ def test_other_model_forward_backward(name):
         from megatron.core.ssm.mamba_mixer import HAVE_MAMBA_SSM
         if not HAVE_MAMBA_SSM:
             pytest.skip('requires the optional mamba-ssm dependency')
-    with _parallel_context():
+    with _parallel_context(needs_glm_patch=name != 'qwen3'):
         config = _config(name)
         model = get_mcore_model(config)[0].cuda().train()
         wrapped = Float16Module(config, model)
