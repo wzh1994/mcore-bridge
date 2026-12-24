@@ -115,6 +115,12 @@ uv pip install -e . --torch-backend=auto
 | peft         | >=0.11,<0.20 |             |      LoRA          |
 
 
+DeepSeek V4.1 优先使用原生混合模型。单卡文本后端使用 Megatron-LM 随附的 Bridge，可在独立环境中安装
+`pip install 'megatron-core[bridge] @ git+https://github.com/NVIDIA/Megatron-LM.git@3ee1c1cdf3fb2af8685c5bcf9cc9b2f93671455b'`，
+避免与单独安装的 Megatron-Bridge 共用 `megatron.bridge` 命名空间。
+请设置 `language_model_only=True` 并关闭 MTP。该后端将混存权重反量化后用于 BF16 训练，冻结 Engram 表，
+导出时需要原始权重目录。Fake QAT 需要原生混合模型。
+
 ## ✨ 模型列表
 
 
