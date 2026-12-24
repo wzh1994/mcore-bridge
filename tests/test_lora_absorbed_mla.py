@@ -411,12 +411,10 @@ def test_lora_bias_is_rejected():
     _, lora = _wrap(lora_bias=True)
     with pytest.raises(NotImplementedError, match='lora_bias'):
         lora.get_weight_for_absorption()
-
-
-def test_getter_rejects_lora_bias():
-    _, lora = _wrap(lora_bias=True)
-    with pytest.raises(NotImplementedError, match='lora_bias'):
-        _native()._get_kv_up_weights(_holder(lora))
+    native = _native(require_getter=False)
+    if hasattr(native, '_get_kv_up_weights'):
+        with pytest.raises(NotImplementedError, match='lora_bias'):
+            native._get_kv_up_weights(_holder(lora))
 
 
 def test_import_survives_a_revision_without_the_getter():

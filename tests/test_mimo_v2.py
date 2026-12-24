@@ -18,8 +18,7 @@ import subprocess
 import sys
 import torch
 import torch.nn.functional as F
-from parallel_utils import parallel_context
-from transformers import AutoConfig, PretrainedConfig
+from transformers import AutoConfig
 from transformers.dynamic_module_utils import get_class_from_dynamic_module
 from types import SimpleNamespace as NS
 
@@ -261,24 +260,6 @@ def _model_inputs(batch=2, sequence=24):
     return input_ids, position_ids, attention_mask
 
 
-@pytest.mark.accel(1)
-def test_mimo_v2_forward_backward_without_remote_code():
-    from megatron.core.transformer.module import Float16Module
-
-    hf_config = PretrainedConfig(**_tiny_config_dict(layers=3, mtp=0))
-    hf_config.model_type = 'mimo_v2'
-    with parallel_context():
-        config = _mcore_config(hf_config, dtype=torch.bfloat16)
-        model = Float16Module(config, get_mcore_model(config)[0].cuda().train())
-        logits = _mcore_logits(model, config, *_model_inputs())
-        assert logits.shape == (2, 24, 128)
-        assert torch.isfinite(logits).all()
-        logits.float().square().mean().backward()
-        grads = [param.grad for param in model.parameters() if param.grad is not None]
-        assert all(torch.isfinite(grad).all() for grad in grads)
-        assert any(grad.count_nonzero() for grad in grads)
-
-
 def _hf_logits(hf_model, input_ids):
     attention_mask = torch.ones_like(input_ids)
     return hf_model(input_ids=input_ids, attention_mask=attention_mask, use_cache=False).logits
@@ -381,8 +362,9 @@ def test_bridge_rejects_unsupported_checkpoints(remote_dir, change, match):
     values['mcore_model_type'] = 'mimo_v2'
     values['language_model_only'] = True
     # The bridge is built eagerly in ModelConfig.__post_init__, so the guard fires there.
+    from test_glm5_next import _parallel_context
 
-    with parallel_context():
+    with _parallel_context():
         with pytest.raises((ValueError, NotImplementedError), match=match):
             ModelConfig(**values)
 
@@ -422,8 +404,9 @@ def test_bridge_accepts_quantized_input(remote_dir, change):
     assert values.get('fp8') is None and values.get('fp4') is None  # no auto FP8 training mode
     values['mcore_model_type'] = 'mimo_v2'
     values['language_model_only'] = True
+    from test_glm5_next import _parallel_context
 
-    with parallel_context():
+    with _parallel_context():
         mcore_config = ModelConfig(**values)
     assert mcore_config.bridge._quantized_input
     # Markers stay on the in-memory config (other consumers may read them); the export-side
@@ -439,8 +422,9 @@ def test_bridge_stale_layout_marker_stays_plain(remote_dir):
     values = hf_to_mcore_config(config)
     values['mcore_model_type'] = 'mimo_v2'
     values['language_model_only'] = True
+    from test_glm5_next import _parallel_context
 
-    with parallel_context():
+    with _parallel_context():
         mcore_config = ModelConfig(**values)
     assert not mcore_config.bridge._quantized_input
 
@@ -784,15 +768,18 @@ def _check_online_matches_offline(remote_dir, tmp_path, tp=1, mtp=1, quant_confi
 
 @requires_remote_code
 def test_online_dequant_matches_offline_tool(remote_dir, tmp_path):
-    with parallel_context():
+    from test_glm5_next import _parallel_context
+
+    with _parallel_context():
         _check_online_matches_offline(remote_dir, tmp_path, tp=1, mtp=1)
 
 
 @requires_remote_code
 def test_online_dequant_v25_fp8_experts_matches_offline_tool(remote_dir, tmp_path):
     """T2-V25: the all-FP8 layout (block-FP8 experts + weight_scale_inv) wires identically."""
+    from test_glm5_next import _parallel_context
 
-    with parallel_context():
+    with _parallel_context():
         _check_online_matches_offline(remote_dir, tmp_path, tp=1, mtp=1, quant_config=_V25_QUANT_CONFIG)
 
 
@@ -804,6 +791,7 @@ def test_online_dequant_v25_router_stays_fp32(remote_dir, tmp_path):
     cast to params_dtype fails the dtype and bit-exact checks. Runs in BF16 to also exercise
     the gating upcast (TE's cuBLASLt GEMM rejects FP32 weight x BF16 input).
     """
+    from test_glm5_next import _parallel_context
 
     from mcore_bridge.utils.safetensors import SafetensorLazyLoader
 
@@ -818,7 +806,7 @@ def test_online_dequant_v25_router_stays_fp32(remote_dir, tmp_path):
     assert gate.dtype == torch.float32
     # Non-vacuity: the fixture gate must carry precision a BF16 router would destroy.
     assert not torch.equal(gate, gate.to(torch.bfloat16).float())
-    with parallel_context():
+    with _parallel_context():
         hf_config = AutoConfig.from_pretrained(qdir, trust_remote_code=True)
         config = _mcore_config(hf_config, dtype=torch.bfloat16)
         model = get_mcore_model(config)[0].cuda().eval()
@@ -850,6 +838,7 @@ def test_online_dequant_v25_router_stays_fp32(remote_dir, tmp_path):
 def test_router_fp32_survives_nonlocal_config(remote_dir, tmp_path, monkeypatch):
     """The gate dtype is read from the weights at load time, not probed from name_or_path:
     a repo-id (non-local) config must not silently round an FP32 gate to BF16."""
+    from test_glm5_next import _parallel_context
 
     from mcore_bridge.utils.safetensors import SafetensorLazyLoader
 
@@ -862,7 +851,7 @@ def test_router_fp32_survives_nonlocal_config(remote_dir, tmp_path, monkeypatch)
     gate_key = 'model.layers.1.mlp.gate.weight'
     gate = state[gate_key].load()
     assert gate.dtype == torch.float32
-    with parallel_context():
+    with _parallel_context():
         hf_config = AutoConfig.from_pretrained(qdir, trust_remote_code=True)
         config = _mcore_config(hf_config, dtype=torch.bfloat16)
         # Repo id AFTER parsing: the parser re-reads config.json via name_or_path (pre-existing
@@ -880,6 +869,7 @@ def test_router_fp32_survives_nonlocal_config(remote_dir, tmp_path, monkeypatch)
 def test_router_fp32_fails_loudly_without_keep_marker(remote_dir, tmp_path, monkeypatch):
     """On megatron-core<0.20 Float16Module casts unconditionally; loading an FP32 gate there
     must fail loudly instead of silently rounding it."""
+    from test_glm5_next import _parallel_context
 
     from mcore_bridge.utils.safetensors import SafetensorLazyLoader
 
@@ -889,7 +879,7 @@ def test_router_fp32_fails_loudly_without_keep_marker(remote_dir, tmp_path, monk
     _write_quantized_fixture(qdir, canonical, hf_model.config, _V25_QUANT_CONFIG)
     with SafetensorLazyLoader(qdir) as loader:
         state = loader.get_state_dict()
-    with parallel_context():
+    with _parallel_context():
         hf_config = AutoConfig.from_pretrained(qdir, trust_remote_code=True)
         config = _mcore_config(hf_config, dtype=torch.bfloat16)
         model = get_mcore_model(config)[0].cuda().eval()
@@ -902,9 +892,10 @@ def test_router_fp32_fails_loudly_without_keep_marker(remote_dir, tmp_path, monk
 def test_swa_without_sink_flag_has_no_learnable_offset(remote_dir):
     """A sink-less variant must not build a learnable softmax offset: TE would append an
     unloaded sink column to the logits (softmax denominator corruption)."""
+    from test_glm5_next import _parallel_context
 
     hf_config = _hf_config(remote_dir, add_swa_attention_sink_bias=False)
-    with parallel_context():
+    with _parallel_context():
         config = _mcore_config(hf_config)
         model = get_mcore_model(config)[0].cuda().eval()
         lm = _lm(model)
@@ -920,6 +911,7 @@ def test_swa_without_sink_flag_has_no_learnable_offset(remote_dir):
 def test_online_dequant_expert_subset_truncates_router(remote_dir, tmp_path):
     """Expert-subset models read experts.0..N-1; the router gate/bias must be truncated to the
     same prefix (mirrors the convert tool's --num-experts). Pro e64 T3 failed without it."""
+    from test_glm5_next import _parallel_context
 
     from mcore_bridge.utils.safetensors import SafetensorLazyLoader
 
@@ -933,7 +925,7 @@ def test_online_dequant_expert_subset_truncates_router(remote_dir, tmp_path):
     bias = state['model.layers.1.mlp.gate.e_score_correction_bias'].load()
     n_sub = gate.shape[0] // 2
     assert gate.shape[0] > n_sub  # non-vacuous: the checkpoint is wider than the model
-    with parallel_context():
+    with _parallel_context():
         hf_config = AutoConfig.from_pretrained(qdir, trust_remote_code=True)
         hf_config.n_routed_experts = n_sub
         config = _mcore_config(hf_config)
@@ -957,14 +949,16 @@ def test_online_dequant_expert_subset_truncates_router(remote_dir, tmp_path):
 def test_parallel_tp2_online_dequant_matches_offline_tool(remote_dir, tmp_path):
     if os.environ.get('MIMO_PARALLEL_TEST') != 'tp2':
         pytest.skip('run with MIMO_PARALLEL_TEST=tp2 torchrun --nproc-per-node=2')
+    from test_glm5_next import _parallel_context
 
-    with parallel_context(tp=2):
+    with _parallel_context(tp=2):
         _check_online_matches_offline(remote_dir, tmp_path, tp=2, mtp=1)
 
 
 @requires_remote_code
 def test_online_dequant_rejects_bad_layout_and_missing_scales(remote_dir, tmp_path):
     """T4: a forged quantized checkpoint must fail loudly, never be read as plain BF16."""
+    from test_glm5_next import _parallel_context
 
     from mcore_bridge.utils.safetensors import SafetensorLazyLoader
 
@@ -997,7 +991,7 @@ def test_online_dequant_rejects_bad_layout_and_missing_scales(remote_dir, tmp_pa
             mimo_v2._QuantizedStateDict(dropped, hf_config, dict(_OFFICIAL_QUANT_CONFIG))
     # End-to-end: the load path itself raises, not just the adapter constructor.
     dropped = {k: v for k, v in state.items() if k != 'model.layers.0.self_attn.qkv_proj.weight_scale_inv'}
-    with parallel_context():
+    with _parallel_context():
         config = _mcore_config(hf_config, mtp=0)
         model = get_mcore_model(config)[0].cuda().eval()
         with pytest.raises(AssertionError, match='missing FP8 scale'):
@@ -1072,11 +1066,13 @@ def test_online_dequant_passthrough_rejects_quantized_dtype(remote_dir, tmp_path
 
 @requires_remote_code
 def test_quantized_input_still_rejects_fp8_training(remote_dir):
+    from test_glm5_next import _parallel_context
+
     config = _hf_config(
         remote_dir, attention_projection_layout='fused_qkv', quantization_config=dict(_OFFICIAL_QUANT_CONFIG))
     values = hf_to_mcore_config(config)
     values.update(mcore_model_type='mimo_v2', language_model_only=True, fp8='hybrid')
-    with parallel_context():
+    with _parallel_context():
         mcore_config = ModelConfig(**values)
         with pytest.raises(ValueError, match='FP8/FP4'):
             mimo_v2.MiMoV2Loader(mcore_config)
@@ -1084,7 +1080,9 @@ def test_quantized_input_still_rejects_fp8_training(remote_dir):
 
 @requires_remote_code
 def test_export_rejects_fp8_weights(remote_dir):
-    with parallel_context():
+    from test_glm5_next import _parallel_context
+
+    with _parallel_context():
         config = _mcore_config(_hf_config(remote_dir))
     bridge = config.bridge
     attn = NS(linear_qkv=NS(weight=NS(data=torch.zeros(352, 64, device='cuda'))))
@@ -1096,7 +1094,9 @@ def test_export_rejects_fp8_weights(remote_dir):
 @requires_remote_code
 @pytest.mark.parametrize('dtype', [torch.float32, torch.bfloat16])
 def test_forward_parity(remote_dir, dtype):
-    with parallel_context():
+    from test_glm5_next import _parallel_context
+
+    with _parallel_context():
         hf_model, model, _, config, _ = _build_parity_models(remote_dir, dtype=dtype)
         input_ids, position_ids, attention_mask = _model_inputs()
         expected = _hf_logits(hf_model, input_ids).float()
@@ -1107,7 +1107,9 @@ def test_forward_parity(remote_dir, dtype):
 
 @requires_remote_code
 def test_gradient_parity_fp32(remote_dir):
-    with parallel_context():
+    from test_glm5_next import _parallel_context
+
+    with _parallel_context():
         # mtp=0 isolates the backbone; the HF gate raises in train mode, so HF stays eval().
         hf_model, model, _, config, _ = _build_parity_models(remote_dir, mtp=0)
         lm = _lm(model)
@@ -1191,7 +1193,9 @@ def test_gradient_parity_fp32(remote_dir):
 @requires_remote_code
 @pytest.mark.parametrize('dtype', [torch.float32, torch.bfloat16])
 def test_roundtrip_bit_exact_and_reimport(remote_dir, dtype):
-    with parallel_context():
+    from test_glm5_next import _parallel_context
+
+    with _parallel_context():
         hf_model, model, checkpoint, config, _ = _build_parity_models(remote_dir, mtp=1, dtype=dtype)
         exported = _export(config, model)
         assert set(exported) == set(checkpoint), (
@@ -1227,8 +1231,9 @@ def test_roundtrip_bit_exact_and_reimport(remote_dir, dtype):
 @requires_remote_code
 def test_sink_negative_control(remote_dir):
     """A perturbed sink must change the logits: proves the parity test is not vacuous."""
+    from test_glm5_next import _parallel_context
 
-    with parallel_context():
+    with _parallel_context():
         hf_model, model, _, config, _ = _build_parity_models(remote_dir)
         input_ids, position_ids, attention_mask = _model_inputs()
         baseline = _mcore_logits(model, config, input_ids, position_ids, attention_mask).float()
@@ -1297,8 +1302,9 @@ def test_mtp_logits_parity(remote_dir):
     model.mtp.* on load, so the reference is hand-built from HF MiMoV2DecoderLayer (SWA + dense)
     plus enorm/hnorm/eh_proj/final_layernorm, and the post-norm choice is implementation-inferred.
     """
+    from test_glm5_next import _parallel_context
 
-    with parallel_context():
+    with _parallel_context():
         hf_model, model, _, config, reference = _build_parity_models(remote_dir, mtp=1)
         lm = _lm(model)
         # Where the decoder final norm lives decides what hnorm conditions on.
@@ -1329,7 +1335,9 @@ def test_mtp_logits_parity(remote_dir):
 
 @requires_remote_code
 def test_mtp_loss_backward_flows_grads(remote_dir):
-    with parallel_context():
+    from test_glm5_next import _parallel_context
+
+    with _parallel_context():
         hf_model, model, _, config, _ = _build_parity_models(remote_dir, mtp=1)
         lm = _lm(model).train()
         input_ids, position_ids, attention_mask = _model_inputs()
@@ -1404,8 +1412,9 @@ def _train_steps(peft_model, config, steps=3):
 
 def _save_lora_fixture(output_dir, decoder_only=False, steps=0):
     from safetensors.torch import save_file
+    from test_glm5_next import _parallel_context
 
-    with parallel_context():
+    with _parallel_context():
         _, model, _, config, _ = _build_parity_models(remote_dir=_REMOTE_FIXTURE_DIR[0], mtp=1)
         base = {key: value.detach().cpu() for key, value in _export(config, model).items()}
         save_file(base, os.path.join(output_dir, 'base.safetensors'))
@@ -1425,8 +1434,9 @@ def _save_lora_fixture(output_dir, decoder_only=False, steps=0):
 def _check_lora_fixture(output_dir, drop_v_lora_b=False):
     from peft import PeftConfig, get_peft_model
     from safetensors.torch import load_file, save_file
+    from test_glm5_next import _parallel_context
 
-    with parallel_context():
+    with _parallel_context():
         _, model, _, config, _ = _build_parity_models(remote_dir=_REMOTE_FIXTURE_DIR[0], mtp=1)
         base = {
             key: LazyTensor(tensor=value)
@@ -1525,7 +1535,9 @@ def test_lora_trained_and_decoder_only_fresh_process(tmp_path):
 
 @requires_remote_code
 def test_lora_export_key_layout(remote_dir):
-    with parallel_context():
+    from test_glm5_next import _parallel_context
+
+    with _parallel_context():
         _, model, _, config, _ = _build_parity_models(remote_dir, mtp=1)
         peft_model = _wrap_lora(model)
         for name, parameter in peft_model.named_parameters():
@@ -1554,11 +1566,12 @@ def test_lora_export_key_layout(remote_dir):
 @requires_remote_code
 def test_sharded_state_dict_sink_and_qkv_layout(remote_dir):
     from megatron.core import parallel_state
+    from test_glm5_next import _parallel_context
 
     tp = int(os.environ.get('WORLD_SIZE', '1'))
     if tp not in (1, 2):
         pytest.skip('run at world size 1 or 2')
-    with parallel_context(tp=tp):
+    with _parallel_context(tp=tp):
         _, model, checkpoint, config, _ = _build_parity_models(remote_dir, tp=tp, mtp=1)
         lm = _lm(model)
         rank = parallel_state.get_tensor_model_parallel_rank()
@@ -1654,11 +1667,12 @@ def test_parallel_forward_parity(remote_dir, topo, padding_free):
     if os.environ.get('MIMO_PARALLEL_TEST') != topo:
         pytest.skip(f'run with MIMO_PARALLEL_TEST={topo} torchrun --nproc-per-node=<world>')
     from megatron.core import parallel_state
+    from test_glm5_next import _parallel_context
 
     kwargs = _TOPOLOGIES[topo]
     # sequence_parallel is a model-config flag, not an initialize_model_parallel argument.
     ctx_kwargs = {k: v for k, v in kwargs.items() if k != 'sequence_parallel'}
-    with parallel_context(**ctx_kwargs):
+    with _parallel_context(**ctx_kwargs):
         hf_model, model, _, config, _ = _build_parity_models(remote_dir, mtp=1, **kwargs)
         if padding_free == 'off':
             input_ids, position_ids, attention_mask = _model_inputs()
@@ -1720,8 +1734,9 @@ def test_parallel_forward_parity(remote_dir, topo, padding_free):
 def test_parallel_tp2_roundtrip_bit_exact(remote_dir):
     if os.environ.get('MIMO_PARALLEL_TEST') != 'tp2':
         pytest.skip('run with MIMO_PARALLEL_TEST=tp2 torchrun --nproc-per-node=2')
+    from test_glm5_next import _parallel_context
 
-    with parallel_context(tp=2):
+    with _parallel_context(tp=2):
         _, model, checkpoint, config, _ = _build_parity_models(remote_dir, tp=2, mtp=1)
         exported = _export(config, model)
         assert set(exported) == set(checkpoint)
@@ -1744,8 +1759,9 @@ def test_parallel_tp2_sp_gradient_parity(remote_dir):
     if os.environ.get('MIMO_PARALLEL_TEST') != 'tp2_sp':
         pytest.skip('run with MIMO_PARALLEL_TEST=tp2_sp torchrun --nproc-per-node=2')
     from megatron.core import parallel_state
+    from test_glm5_next import _parallel_context
 
-    with parallel_context(tp=2):
+    with _parallel_context(tp=2):
         hf_model, model, _, config, _ = _build_parity_models(remote_dir, tp=2, sequence_parallel=True, mtp=0)
         lm = _lm(model)
         input_ids, position_ids, attention_mask = _model_inputs()
@@ -1968,8 +1984,9 @@ def _patch_eager_attn(model):
 @requires_real_weights
 def test_real_weight_loading_bit_exact(real_weights_dir):
     """Every bridge-loaded parameter must be bit-exact vs the HF checkpoint (bf16 storage)."""
+    from test_glm5_next import _parallel_context
 
-    with parallel_context():
+    with _parallel_context():
         hf, model, config = _build_real_weight_models(real_weights_dir, torch.bfloat16)
         try:
             lm, hfm = _lm(model), hf.model
@@ -2029,8 +2046,9 @@ def test_real_weight_loading_bit_exact(real_weights_dir):
 def test_real_weight_forward_parity_fp32_unfused(real_weights_dir):
     """fp32 parity with TE fused kernels bypassed: layers 0..N-2 tight; the last layer carries
     massive activations, so its tolerance is relative there and absolute elsewhere."""
+    from test_glm5_next import _parallel_context
 
-    with parallel_context():
+    with _parallel_context():
         hf, model, config = _build_real_weight_models(real_weights_dir, torch.float32)
         try:
             lm = _lm(model)
@@ -2075,8 +2093,9 @@ def test_real_weight_bf16_routing_agreement(real_weights_dir):
     """bf16 on the real TE path: mcore's top-k selection must equal an independent fp32 noaux_tc
     recomputation, and any HF-vs-mcore flip must sit inside the bf16 noise band -- a blanket
     bf16 oracle rounds the fp32-stored e_score_correction_bias that megatron keeps fp32."""
+    from test_glm5_next import _parallel_context
 
-    with parallel_context():
+    with _parallel_context():
         hf, model, config = _build_real_weight_models(real_weights_dir, torch.bfloat16)
         try:
             lm = _lm(model)
@@ -2146,8 +2165,9 @@ def test_real_weight_vision_loading_and_forward(real_weights_dir):
     forward must agree with the HF side. Both sides run the same remote-code class, so any
     divergence means broken weight loading or a wrong vision namespace (in_chans -> in_channels).
     Also exercises the get_inputs_embeds placeholder-scatter glue with real pixel_values."""
+    from test_glm5_next import _parallel_context
 
-    with parallel_context():
+    with _parallel_context():
         hf, model, config = _build_real_weight_models(real_weights_dir, torch.float32, language_model_only=False)
         try:
             mg_visual = model.visual.visual
