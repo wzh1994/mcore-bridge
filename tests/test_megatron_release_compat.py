@@ -1,5 +1,5 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
-"""Release-boundary contracts for the megatron-core >=0.18,<0.22 compatibility range."""
+"""Release-boundary contracts for supported Megatron Core versions."""
 import copy
 import inspect
 import pytest
@@ -253,6 +253,8 @@ def test_forked_transformer_layer_and_te_graph_registration():
         layer = TransformerLayer(
             ModelConfig(**base), copy.deepcopy(submodules), layer_number=1, pg_collection=pg).cuda()
         assert type(layer.mlp) is Glm4MLP
+        if hasattr(McoreTransformerLayer, '_moe_input_multi_read_num_reads'):
+            assert layer._moe_input_num_reads == layer._moe_input_multi_read_num_reads()
         hidden = torch.randn(3, 1, 64, device='cuda', dtype=torch.bfloat16)
         mask = torch.triu(torch.ones(1, 1, 3, 3, device='cuda', dtype=torch.bool), diagonal=1)
         with torch.no_grad():
@@ -287,7 +289,7 @@ def test_v41_unavailable_without_callable_stack_spec():
         assert deepseek_v41.hybrid_dsv4_stack_spec is None
 
 
-def test_cp_partition_mode_mirrors_to_attention_cp_layout():
+def test_cp_partition_mode_matches_core_layout_semantics():
     from megatron.core.transformer import TransformerConfig
     from test_glm5_next import _parallel_context
 
@@ -308,10 +310,22 @@ def test_cp_partition_mode_mirrors_to_attention_cp_layout():
         mcore_model_type='glm4',
     )
     with _parallel_context(needs_glm_patch=False):
+        fields = TransformerConfig.__dataclass_fields__
+        assert ModelConfig(**base).cp_partition_mode == 'zigzag'
+        if 'attention_cp_layout' not in fields:
+            with pytest.raises(ValueError, match='older cores only support zigzag'):
+                ModelConfig(**base, cp_partition_mode='contiguous')
+            return
         cfg = ModelConfig(**base, cp_partition_mode='contiguous')
-        if 'attention_cp_layout' in TransformerConfig.__dataclass_fields__:
-            assert cfg.attention_cp_layout == 'contiguous'
         assert cfg.cp_partition_mode == 'contiguous'
-        if 'attention_cp_layout' in TransformerConfig.__dataclass_fields__:
-            canonical = ModelConfig(**base, attention_cp_layout='contiguous')
+        canonical = ModelConfig(**base, attention_cp_layout='contiguous')
+        if 'global_cp_layout' in fields:
+            assert cfg.global_cp_layout == 'contiguous'
+            assert cfg.attention_cp_layout == 'zigzag'
+            assert canonical.cp_partition_mode == canonical.global_cp_layout == 'zigzag'
+            assert canonical.attention_cp_layout == 'contiguous'
+            with pytest.raises(ValueError, match='Conflicting'):
+                ModelConfig(**base, cp_partition_mode='zigzag', global_cp_layout='contiguous')
+        else:
+            assert cfg.attention_cp_layout == 'contiguous'
             assert canonical.cp_partition_mode == 'contiguous'

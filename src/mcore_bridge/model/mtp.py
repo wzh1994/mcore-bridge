@@ -93,6 +93,11 @@ def get_mtp_capabilities() -> MtpCapabilities:
 
     layer_fwd = _params(McoreMultiTokenPredictionLayer.forward)
     emb_fwd = _params(getattr(McoreMultiTokenPredictionLayer, '_get_embeddings', None))
+    if 'layer_inputs' in layer_fwd:
+        # The tracked loop still receives flat GPT inputs. Core now prepares the
+        # shifted token state separately and passes AuxInputs to the inner layer.
+        emb_fwd = _params(McoreMultiTokenPredictionLayer._shift_and_embed)
+        layer_fwd = tuple(dict.fromkeys(layer_fwd + _params(MultiTokenPredictionLayer._forward_prepared)))
     ckpt = _params(getattr(McoreMultiTokenPredictionLayer, '_checkpointed_forward', None))
     block_fwd = _params(McoreMultiTokenPredictionBlock.forward)
     has_roll_context = hasattr(_mtp_mod, 'MTPSequenceRollContext')
@@ -393,11 +398,54 @@ class MultiTokenPredictionLayer(McoreMultiTokenPredictionLayer):
             self._pending_extras = {**(self._pending_extras or {}), **inner_kwargs}
 
         try:
+            if 'layer_inputs' in allowed and 'embedding' in filtered:
+                return self._forward_prepared(**filtered)
             return McoreMultiTokenPredictionLayer.forward(self, *args, **filtered)
         finally:
             self._pending_decoder_input = None
             self._pending_extras = None
             self._pending_depth = 0
+
+    def _forward_prepared(self,
+                          hidden_states,
+                          input_ids,
+                          position_ids,
+                          embedding,
+                          attention_mask,
+                          packed_seq_params=None,
+                          padding_mask=None,
+                          mtp_input_mask=None,
+                          rotary_pos_emb=None,
+                          rotary_pos_cos=None,
+                          rotary_pos_sin=None,
+                          sequence_len_offset=None,
+                          attention_bias=None):
+        from megatron.core.transformer.layer_interface import AuxInputs, RotaryInputs
+
+        ids, pos, padding, mask, decoder, hidden = self._get_embeddings(
+            input_ids=input_ids,
+            position_ids=position_ids,
+            hidden_states=hidden_states,
+            embedding=embedding,
+            packed_seq_params=packed_seq_params,
+            padding_mask=padding_mask,
+            mtp_input_mask=mtp_input_mask)
+        inputs = AuxInputs(
+            attention_mask=attention_mask,
+            attention_bias=attention_bias,
+            padding_mask=padding,
+            packed_seq_params=packed_seq_params,
+            sequence_len_offset=sequence_len_offset,
+            rotary=RotaryInputs(pos_emb=rotary_pos_emb, cos=rotary_pos_cos, sin=rotary_pos_sin))
+        output = super().forward(_mtp_mod._prepare_mtp_hidden_states(hidden), decoder, inputs)
+        return output, ids, pos, padding, mask
+
+    def _upstream_embeddings(self, *args, **kwargs):
+        if not hasattr(self, '_shift_and_embed'):
+            return super()._get_embeddings(*args, **kwargs)
+        hidden = kwargs.pop('hidden_states')
+        decoder, ids, pos, mask, padding = self._shift_and_embed(**kwargs)
+        return ids, pos, padding, mask, decoder, hidden
 
     def _get_embeddings(self, *args, **kwargs):
         caps = get_mtp_capabilities()
@@ -408,7 +456,7 @@ class MultiTokenPredictionLayer(McoreMultiTokenPredictionLayer):
             hs = kwargs.get('hidden_states')
             placeholder = hs.detach() if torch.is_tensor(hs) else None
             kwargs['embedding'] = _PrecomputedEmbeddingStub(kwargs['embedding'], placeholder)
-        result = McoreMultiTokenPredictionLayer._get_embeddings(self, *args, **kwargs)
+        result = self._upstream_embeddings(*args, **kwargs)
 
         # Upstream returns 5 values on releases and 6 on dev (mtp_input_mask at
         # index 3). Keep the tuple shape intact so the caller's unpacking matches.
@@ -480,6 +528,20 @@ class MultiTokenPredictionLayer(McoreMultiTokenPredictionLayer):
 
     def _checkpointed_forward(self, *args, **kwargs):
         caps = get_mtp_capabilities()
+        if args and 'layer_inputs' in caps.layer_forward_params:
+            if not self._pending_extras:
+                return super()._checkpointed_forward(*args, **kwargs)
+            # Stage AuxInputs' tensor leaves with the per-depth bridge extras.
+            from torch.utils._pytree import tree_flatten, tree_unflatten
+
+            hidden, decoder, inputs = args
+            leaves, spec = tree_flatten(inputs)
+
+            def project(hidden, decoder, leaves):
+                return self._proj_and_transformer_layer(hidden, decoder, tree_unflatten(leaves, spec))
+
+            return self._bridge_checkpoint(project, dict(hidden=hidden, decoder=decoder, leaves=leaves),
+                                           self._pending_extras)
         has_containers = any(isinstance(v, (dict, list, tuple)) for v in kwargs.values())
         if self._pending_extras or caps.needs_padding_recompute_fix or has_containers:
             # Bridge-owned when extras need a graph boundary, 0.18.x lacks padding_mask, or a

@@ -244,6 +244,9 @@ class TransformerLayer(McoreTransformerLayer):
         if hasattr(self, '_set_offload_modules'):
             from megatron.core.transformer.transformer_layer import _get_offloading_interface
             self._set_offload_modules()
+            # The forked constructor must initialize the read count used by Core's inherited MLP.
+            if hasattr(self, '_moe_input_multi_read_num_reads'):
+                self._moe_input_num_reads = self._moe_input_multi_read_num_reads()
             self.off_interface = _get_offloading_interface()
             self.mlp_norm_manager = None
         else:
