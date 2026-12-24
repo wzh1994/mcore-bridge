@@ -759,9 +759,9 @@ class Qwen4ExpTextPLELayer(nn.Module):
 
     @staticmethod
     def _cp_partition_mode(packed_seq_params) -> str:
-        """CP split layout. It rides on the batch (mcore's ``PackedSeqParams`` has no such field,
-        ms-swift attaches it); the geometry below is zigzag only, so contiguous must be rejected."""
-        return getattr(packed_seq_params, 'cp_partition_mode', 'zigzag')
+        """Core 0.22 uses None for batches without layout conversion. Older batches omit the field."""
+        mode = getattr(packed_seq_params, 'cp_partition_mode', None)
+        return 'zigzag' if mode is None else mode
 
     @staticmethod
     def _document_start(token: int, documents: List[tuple]) -> int:

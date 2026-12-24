@@ -1,5 +1,5 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
-"""Release-boundary contracts for the megatron-core >=0.18,<0.22 compatibility range."""
+"""Release-boundary contracts for supported Megatron Core versions."""
 import copy
 import inspect
 import pytest
@@ -123,6 +123,15 @@ def test_glm5_rejects_megatron_dev_tree(monkeypatch):
     monkeypatch.setattr(apply_megatron_patch, 'is_dev_tree', lambda root: True)
     with pytest.raises(ImportError, match='0.21 release only'):
         require_glm5_hybrid()
+
+
+def test_gdn_accepts_calls_with_and_without_attention_mask():
+    from mcore_bridge.model.modules.gated_delta_net import GatedDeltaNet
+
+    forward = inspect.signature(GatedDeltaNet.forward)
+    hidden_states = torch.empty(1, 1, 8)
+    forward.bind(None, hidden_states, attention_mask=None)
+    forward.bind(None, hidden_states, inference_context=None, packed_seq_params=None)
 
 
 def test_masked_router_replay_uses_call_topk_idx_only_for_replay():
@@ -253,6 +262,8 @@ def test_forked_transformer_layer_and_te_graph_registration():
         layer = TransformerLayer(
             ModelConfig(**base), copy.deepcopy(submodules), layer_number=1, pg_collection=pg).cuda()
         assert type(layer.mlp) is Glm4MLP
+        if hasattr(McoreTransformerLayer, '_moe_input_multi_read_num_reads'):
+            assert layer._moe_input_num_reads == layer._moe_input_multi_read_num_reads()
         hidden = torch.randn(3, 1, 64, device='cuda', dtype=torch.bfloat16)
         mask = torch.triu(torch.ones(1, 1, 3, 3, device='cuda', dtype=torch.bool), diagonal=1)
         with torch.no_grad():
@@ -287,7 +298,7 @@ def test_v41_unavailable_without_callable_stack_spec():
         assert deepseek_v41.hybrid_dsv4_stack_spec is None
 
 
-def test_cp_partition_mode_mirrors_to_attention_cp_layout():
+def test_cp_partition_mode_matches_core_layout_semantics():
     from megatron.core.transformer import TransformerConfig
     from test_glm5_next import _parallel_context
 
@@ -309,9 +320,16 @@ def test_cp_partition_mode_mirrors_to_attention_cp_layout():
     )
     with _parallel_context(needs_glm_patch=False):
         cfg = ModelConfig(**base, cp_partition_mode='contiguous')
-        if 'attention_cp_layout' in TransformerConfig.__dataclass_fields__:
-            assert cfg.attention_cp_layout == 'contiguous'
+        assert ModelConfig(**base).cp_partition_mode == 'zigzag'
         assert cfg.cp_partition_mode == 'contiguous'
-        if 'attention_cp_layout' in TransformerConfig.__dataclass_fields__:
-            canonical = ModelConfig(**base, attention_cp_layout='contiguous')
+        canonical = ModelConfig(**base, attention_cp_layout='contiguous')
+        if 'global_cp_layout' in TransformerConfig.__dataclass_fields__:
+            assert cfg.global_cp_layout == 'contiguous'
+            assert cfg.attention_cp_layout == 'zigzag'
+            assert canonical.cp_partition_mode == canonical.global_cp_layout == 'zigzag'
+            assert canonical.attention_cp_layout == 'contiguous'
+            with pytest.raises(ValueError, match='Conflicting'):
+                ModelConfig(**base, cp_partition_mode='zigzag', global_cp_layout='contiguous')
+        else:
+            assert cfg.attention_cp_layout == 'contiguous'
             assert canonical.cp_partition_mode == 'contiguous'

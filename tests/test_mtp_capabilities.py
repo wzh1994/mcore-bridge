@@ -88,13 +88,33 @@ def test_get_embeddings_preserves_upstream_tuple_shape(monkeypatch):
     mtp_mask = torch.ones(1, 2, dtype=torch.bool)
 
     for result in ((ids, ids, pmask, dec, hs), (ids, ids, pmask, mtp_mask, dec, hs)):
-        monkeypatch.setattr(
-            mtp_mod.McoreMultiTokenPredictionLayer, '_get_embeddings', lambda *args, _result=result, **kwargs: _result)
+        # Exercise the real legacy entry point on installations that still provide it.
+        if hasattr(layer, '_shift_and_embed'):
+            monkeypatch.setattr(layer, '_upstream_embeddings', lambda *args, _result=result, **kwargs: _result)
+        else:
+            monkeypatch.setattr(
+                mtp_mod.McoreMultiTokenPredictionLayer,
+                '_get_embeddings',
+                lambda *args, _result=result, **kwargs: _result)
         out = layer._get_embeddings(input_ids=ids, position_ids=ids)
         assert len(out) == len(result)
         assert torch.equal(out[-2], dec)
         if len(result) == 6:
             assert out[3] is mtp_mask
+
+
+def test_shift_and_embed_preserves_mask_order():
+    ids = torch.arange(4).reshape(1, 4)
+    positions = ids + 1
+    padding = ids == 3
+    valid = ids > 0
+    decoder = torch.randn(4, 1, 2)
+    hidden = torch.randn_like(decoder)
+    layer = SimpleNamespace(_shift_and_embed=lambda **kw: (decoder, ids, positions, valid, padding))
+    result = MultiTokenPredictionLayer._upstream_embeddings(layer, hidden_states=hidden)
+    expected = (ids, positions, padding, valid, decoder, hidden)
+    assert len(result) == len(expected)
+    assert all(actual is ref for actual, ref in zip(result, expected))
 
 
 def test_get_inner_layer_kwargs_routes_into_extras(monkeypatch):

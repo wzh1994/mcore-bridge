@@ -349,7 +349,9 @@ class ModelConfig(TransformerConfig):
     persist_layer_norm: bool = True
     deallocate_pipeline_outputs: bool = True
     cp_comm_type: str = 'p2p'
-    cp_partition_mode: Literal['zigzag', 'contiguous'] = 'zigzag'
+    # Core 0.22 owns this alias and distinguishes global layout from attention layout.
+    if 'global_cp_layout' not in TransformerConfig.__dataclass_fields__:
+        cp_partition_mode: Literal['zigzag', 'contiguous'] = 'zigzag'
 
     # other
     task_type: Literal['causal_lm', 'seq_cls', 'embedding', 'generative_reranker'] = 'causal_lm'
@@ -475,7 +477,8 @@ class ModelConfig(TransformerConfig):
                                  'under two names; set only one of them.')
         # Megatron-Core 0.20 renamed cp_partition_mode to attention_cp_layout; keep both spellings
         # in sync so bridge/swift callers that pass the dev-era field still select contiguous CP.
-        if 'attention_cp_layout' in TransformerConfig.__dataclass_fields__:
+        core_fields = TransformerConfig.__dataclass_fields__
+        if 'attention_cp_layout' in core_fields and 'global_cp_layout' not in core_fields:
             default = self.__dataclass_fields__['cp_partition_mode'].default
             alias_value, canonical_value = self.cp_partition_mode, self.attention_cp_layout
             if alias_value != canonical_value:
@@ -487,7 +490,7 @@ class ModelConfig(TransformerConfig):
                     raise ValueError(f'cp_partition_mode={alias_value} and attention_cp_layout='
                                      f'{canonical_value} are the same knob under two names; '
                                      'set only one of them.')
-        elif self.cp_partition_mode != 'zigzag':
+        elif 'attention_cp_layout' not in core_fields and self.cp_partition_mode != 'zigzag':
             raise ValueError(
                 f"cp_partition_mode={self.cp_partition_mode!r} requires megatron-core with attention_cp_layout "
                 '(>= 0.20); older cores only support zigzag layout.')

@@ -179,7 +179,7 @@ class GatedDeltaNet(_GatedDeltaNet):
     def forward(
         self,
         hidden_states: torch.Tensor,
-        attention_mask: torch.Tensor,
+        attention_mask: Optional[torch.Tensor] = None,
         key_value_states: Optional[torch.Tensor] = None,
         inference_context: Optional[BaseInferenceContext] = None,
         attention_bias: Optional[torch.Tensor] = None,
@@ -194,7 +194,7 @@ class GatedDeltaNet(_GatedDeltaNet):
 
         Args:
             hidden_states (Tensor): Hidden states.
-            attention_mask (Tensor): Attention mask.
+            attention_mask (Optional[Tensor]): Legacy argument. Core's GDN interface passes sequence boundaries only.
             key_value_states (Optional[Tensor]): Key/value states (for cross attention).
             inference_context (Optional[BaseInferenceContext]): Inference context that manages
                 KV cache.
