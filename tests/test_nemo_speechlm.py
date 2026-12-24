@@ -288,6 +288,7 @@ def test_tiny_model_nemo_roundtrip_and_audio_backward():
         assert exported['llm.lm_head.weight'].shape == (32, 16)
         assert 'llm.model.layers.0.mixer._fp32_params.A_log' in exported
         assert exported['llm.model.layers.1.mixer.experts.gate_and_up_projs'].shape == (2, 16, 8)
+        assert not any('.experts.' in key and key.endswith('.gate_proj.weight') for key in exported)
         assert exported['llm.model.layers.1.mixer.experts.down_projs'].shape == (2, 8, 16)
 
         reloaded = get_mcore_model(config)[0].cuda()
@@ -473,7 +474,7 @@ def test_nemo_speechlm_tp2_sp_roundtrip_forward_backward():
         model, config = _parallel_roundtrip(tp=2, sequence_parallel=True, mtp=mtp)
         _attach_visual(model, config)
         logits = _test_logits(model, requires_grad=True)
-        assert logits.shape == (1, 6, 32)
+        assert logits.shape == (1, 16, 32)
         logits.sum().backward()
         assert model.visual.perception.scale.grad is not None
         if mtp:
@@ -490,7 +491,7 @@ def test_nemo_speechlm_ep2_roundtrip_forward_backward():
         model, config = _parallel_roundtrip(ep=2, mtp=mtp)
         _attach_visual(model, config)
         logits = _test_logits(model, requires_grad=True)
-        assert logits.shape == (1, 6, 32)
+        assert logits.shape == (1, 16, 32)
         logits.sum().backward()
         assert model.visual.perception.scale.grad is not None
         if mtp:

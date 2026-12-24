@@ -216,7 +216,7 @@ class LinearAttention(SelfAttention):
         if enable_tp:
             core_attn_out = scatter_to_tensor_model_parallel_region(core_attn_out)
         g_proj = self.g_proj(hidden_states)[0]
-        core_attn_out = core_attn_out * torch.sigmoid_(g_proj)
+        core_attn_out = core_attn_out * torch.sigmoid(g_proj)
         nvtx_range_push(suffix='linear_proj')
         output, bias = self.linear_proj(core_attn_out)
         nvtx_range_pop(suffix='linear_proj')

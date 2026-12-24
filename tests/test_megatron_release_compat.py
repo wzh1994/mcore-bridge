@@ -181,7 +181,7 @@ def test_topk_router_preserves_mtp_replay_tag():
     from mcore_bridge.model.modules.router_replay import MaskedRouterReplay
     from mcore_bridge.model.modules.topk_router import TopKRouter
 
-    with _parallel_context(needs_glm_patch=False):
+    with _parallel_context():
         pg = ProcessGroupCollection.use_mpu_process_groups()
         base = dict(
             num_layers=1,
@@ -225,7 +225,7 @@ def test_forked_transformer_layer_and_te_graph_registration():
     from mcore_bridge.model.gpts.glm4 import Glm4MLP
     from mcore_bridge.model.modules.transformer_layer import TransformerLayer
 
-    with _parallel_context(needs_glm_patch=False):
+    with _parallel_context():
         pg = ProcessGroupCollection.use_mpu_process_groups()
         submodules = copy.deepcopy(get_gpt_layer_with_transformer_engine_spec().submodules)
         mlp_spec = submodules.mlp
@@ -307,7 +307,12 @@ def test_cp_partition_mode_mirrors_to_attention_cp_layout():
         llm_model_type='glm4',
         mcore_model_type='glm4',
     )
-    with _parallel_context(needs_glm_patch=False):
+    with _parallel_context():
+        if 'attention_cp_layout' not in TransformerConfig.__dataclass_fields__:
+            assert ModelConfig(**base).cp_partition_mode == 'zigzag'
+            with pytest.raises(ValueError, match='older cores only support zigzag'):
+                ModelConfig(**base, cp_partition_mode='contiguous')
+            return
         cfg = ModelConfig(**base, cp_partition_mode='contiguous')
         if 'attention_cp_layout' in TransformerConfig.__dataclass_fields__:
             assert cfg.attention_cp_layout == 'contiguous'

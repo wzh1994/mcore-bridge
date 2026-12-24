@@ -186,11 +186,14 @@ def _glm_numerical_patch_installed() -> bool:
     return not is_dev_tree(root) and is_applied(root)
 
 
-@contextmanager
-def _parallel_context(tp=1, pp=1, ep=1, cp=1, needs_glm_patch=True):
-    # GLM-5.3 is supported only on megatron-core 0.21 with the packaged patch applied.
-    if needs_glm_patch and not _glm_numerical_patch_installed():
+def _glm_parallel_context(tp=1, pp=1, ep=1, cp=1):
+    if not _glm_numerical_patch_installed():
         pytest.skip(_GLM_PATCH_REASON)
+    return _parallel_context(tp=tp, pp=pp, ep=ep, cp=cp)
+
+
+@contextmanager
+def _parallel_context(tp=1, pp=1, ep=1, cp=1):
     if not torch.cuda.is_available():
         pytest.skip('CUDA is required')
     world_size = int(os.environ.get('WORLD_SIZE', '1'))
@@ -371,7 +374,7 @@ def test_glm5_config_wires_the_glm_guard(monkeypatch):
     calls = []
     monkeypatch.setattr(glm5_next, 'require_glm5_hybrid', lambda: calls.append(True))
 
-    with _parallel_context(needs_glm_patch=False):
+    with _parallel_context():
         config = _mcore_config(_tiny_glm_config(moe=True))
 
         assert calls == [True]
@@ -492,10 +495,12 @@ def test_glm5_rejects_inference_contexts():
     from mcore_bridge.model.mm_gpts.glm5_next import Glm5NextHybridModel
 
     model = object.__new__(Glm5NextHybridModel)
-    torch.nn.Module.__init__(model)
-    # MegatronModule.__call__ reads self.config.cuda_graph_impl first to decide on TE cudagraphs, so a
-    # bare instance needs a config, otherwise it never reaches the inference guard inside forward.
-    model.config = SimpleNamespace(cuda_graph_impl='none')
+    if isinstance(model, torch.nn.Module):
+        torch.nn.Module.__init__(model)
+        model.config = SimpleNamespace(cuda_graph_impl='none')
+    else:
+        # The fallback base on Core releases without HybridModel has no Module.__call__.
+        model = model.forward
     input_ids = torch.zeros(1, 1, dtype=torch.long)
     position_ids = torch.zeros(1, 1, dtype=torch.long)
     with pytest.raises(NotImplementedError, match='inference'):
@@ -563,7 +568,7 @@ def _lm_of(model):
 
 def test_glm5_mtp_builds_non_mhc_eh_proj_head():
     """GLM's MTP head is non-mHC despite the mHC backbone: fused eh_proj, no hyper-connected inner block."""
-    with _parallel_context():
+    with _glm_parallel_context():
         model, config = _build_glm_mtp_model(mtp=1)
         lm = _lm_of(model)
         assert config.mtp_hybrid_override_pattern == 'DE'
@@ -582,7 +587,7 @@ def test_glm5_mtp_builds_non_mhc_eh_proj_head():
 
 def test_glm5_mtp_bridge_roundtrip_matches_checkpoint_layout():
     """mcore -> hf export of the MTP head matches the real GLM-5.3-Flash key layout and re-imports bit-exactly."""
-    with _parallel_context():
+    with _glm_parallel_context():
         model_a, config = _build_glm_mtp_model(mtp=1, seed=5)
         exported = _export_to_hf(config, model_a)
         hf_idx = config.num_layers // 2  # MTP head lives at decoder-layer index num_hidden_layers
@@ -609,7 +614,7 @@ def test_glm5_mtp_forward_backward_flows_grads_to_head():
 
     BF16 uses the FLA/Triton chunk-KDA path; the FP32 KDA backward needs a TileLang/nvcc toolchain.
     """
-    with _parallel_context():
+    with _glm_parallel_context():
         model, _ = _build_glm_mtp_model(mtp=1, dtype=torch.bfloat16)
         lm = _lm_of(model).train()
         input_ids, position_ids, attention_mask = _model_inputs(batch=2, sequence=8)
@@ -632,7 +637,7 @@ def test_glm5_mtp_cp2_packed_forward_backward():
     """KPool gates must follow the same CP gather/reorder as their indexer keys."""
     if os.environ.get('GLM5_MTP_PARALLEL_TEST') != 'cp2':
         pytest.skip('run with GLM5_MTP_PARALLEL_TEST=cp2 torchrun --nproc-per-node=2')
-    with _parallel_context(cp=2):
+    with _glm_parallel_context(cp=2):
         model, _ = _build_glm_mtp_model(mtp=1, dtype=torch.bfloat16, cp=2)
         lm = _lm_of(model).train()
         input_ids, position_ids, packed_seq_params = _packed_inputs([16])
@@ -663,7 +668,7 @@ def test_glm5_mtp_tp2_sequence_parallel_packed_forward_backward():
     if os.environ.get('GLM5_MTP_PARALLEL_TEST') != 'tp2_sp':
         pytest.skip('run with GLM5_MTP_PARALLEL_TEST=tp2_sp torchrun --nproc-per-node=2')
     pytest.importorskip('tilelang')
-    with _parallel_context(tp=2):
+    with _glm_parallel_context(tp=2):
         model, _ = _build_glm_mtp_model(
             mtp=1,
             dtype=torch.bfloat16,
@@ -716,7 +721,7 @@ def test_glm5_kda_head_sharding_matches_world8():
 def test_glm5_cuda_forward_and_checkpoint_parity():
     if os.environ.get('GLM5_PARALLEL_TEST') is not None:
         pytest.skip('single-rank CUDA parity test')
-    with _parallel_context():
+    with _glm_parallel_context():
         hf_model, lm_head, model, checkpoint, config = _build_parity_models(moe=True)
         input_ids, position_ids, attention_mask = _model_inputs()
         with torch.no_grad():
@@ -737,7 +742,7 @@ def test_glm5_cuda_forward_and_checkpoint_parity():
 def test_glm5_bf16_forward_and_gradient_parity():
     if os.environ.get('GLM5_PARALLEL_TEST') is not None:
         pytest.skip('single-rank CUDA parity test')
-    with _parallel_context():
+    with _glm_parallel_context():
         hf_model, lm_head, model, _, _ = _build_parity_models(dtype=torch.bfloat16)
         input_ids, position_ids, attention_mask = _model_inputs()
         expected = _hf_logits(hf_model, lm_head, input_ids)
@@ -772,7 +777,7 @@ def test_glm5_bf16_forward_and_gradient_parity():
 def test_glm5_bf16_deterministic_kda_conv_parity():
     if os.environ.get('GLM5_PARALLEL_TEST') is not None:
         pytest.skip('single-rank CUDA parity test')
-    with _parallel_context():
+    with _glm_parallel_context():
         hf_model, lm_head, model, _, _ = _build_parity_models(moe=True, dtype=torch.bfloat16, deterministic=True)
         input_ids, position_ids, attention_mask = _model_inputs()
         with torch.no_grad():
@@ -785,7 +790,7 @@ def test_glm5_bf16_optimized_dsa_model_parity():
     pytest.importorskip('tilelang')
     if os.environ.get('GLM5_PARALLEL_TEST') is not None:
         pytest.skip('single-rank CUDA parity test')
-    with _parallel_context():
+    with _glm_parallel_context():
         hf_model, lm_head, model, _, _ = _build_parity_models(dtype=torch.bfloat16, optimized_dsa=True)
         input_ids, position_ids, attention_mask = _model_inputs(batch=1)
         cu_seqlens = torch.tensor([0, input_ids.shape[1]], device='cuda', dtype=torch.int32)
@@ -870,7 +875,7 @@ def test_glm5_packed_forward_parity(lengths):
     pytest.importorskip('tilelang')
     if os.environ.get('GLM5_PARALLEL_TEST') is not None:
         pytest.skip('single-rank CUDA parity test')
-    with _parallel_context():
+    with _glm_parallel_context():
         hf_model, lm_head, model, _, _ = _build_parity_models(dtype=torch.bfloat16, optimized_dsa=True)
         input_ids, position_ids, packed_seq_params = _packed_inputs(lengths)
         with _hybrid_path_probe() as counts:
@@ -885,7 +890,7 @@ def test_glm5_packed_backward_produces_finite_grads():
     pytest.importorskip('tilelang')
     if os.environ.get('GLM5_PARALLEL_TEST') is not None:
         pytest.skip('single-rank CUDA parity test')
-    with _parallel_context():
+    with _glm_parallel_context():
         _, _, model, _, _ = _build_parity_models(dtype=torch.bfloat16, optimized_dsa=True)
         input_ids, position_ids, packed_seq_params = _packed_inputs([5, 7, 3])
         with _hybrid_path_probe() as counts:
@@ -915,7 +920,7 @@ def test_glm5_packed_backward_produces_finite_grads():
 def test_glm5_tp2_sequence_parallel_forward_parity():
     if os.environ.get('GLM5_PARALLEL_TEST') != 'tp2':
         pytest.skip('run with GLM5_PARALLEL_TEST=tp2 torchrun --nproc-per-node=2')
-    with _parallel_context(tp=2):
+    with _glm_parallel_context(tp=2):
         hf_model, lm_head, model, _, _ = _build_parity_models(tp=2, sequence_parallel=True)
         input_ids, position_ids, attention_mask = _model_inputs()
         with torch.no_grad():
@@ -944,7 +949,7 @@ def test_glm5_tp2_kda_sharded_state_dict_declares_global_shapes():
     not replicated; only a dist-checkpointing assertion catches a local-shard-as-global bug."""
     if os.environ.get('GLM5_PARALLEL_TEST') != 'tp2':
         pytest.skip('run with GLM5_PARALLEL_TEST=tp2 torchrun --nproc-per-node=2')
-    with _parallel_context(tp=2):
+    with _glm_parallel_context(tp=2):
         _, _, model, _, _ = _build_parity_models(tp=2, sequence_parallel=True)
         kda = model.language_model.decoder.layers[0].inner_layer.self_attention
         tp_size = 2
@@ -990,7 +995,7 @@ def test_glm5_tp2_kda_sharded_state_dict_declares_global_shapes():
 def test_glm5_pp2_pipeline_schedule_forward_parity():
     if os.environ.get('GLM5_PARALLEL_TEST') != 'pp2':
         pytest.skip('run with GLM5_PARALLEL_TEST=pp2 torchrun --nproc-per-node=2')
-    with _parallel_context(pp=2):
+    with _glm_parallel_context(pp=2):
         from megatron.core.pipeline_parallel.schedules import get_forward_backward_func
 
         hf_model, lm_head, model, _, _ = _build_parity_models(pp=2)
@@ -1056,7 +1061,7 @@ def test_glm5_pp2_pipeline_schedule_forward_parity():
 def test_glm5_ep2_forward_parity():
     if os.environ.get('GLM5_PARALLEL_TEST') != 'ep2':
         pytest.skip('run with GLM5_PARALLEL_TEST=ep2 torchrun --nproc-per-node=2')
-    with _parallel_context(ep=2):
+    with _glm_parallel_context(ep=2):
         hf_model, lm_head, model, _, _ = _build_parity_models(moe=True, ep=2)
         input_ids, position_ids, attention_mask = _model_inputs()
         with torch.no_grad():
@@ -1108,7 +1113,7 @@ def _export_to_hf(config, mcore_model):
 @pytest.mark.parametrize('dtype', [torch.float32, torch.bfloat16])
 def test_glm5_bridge_hf_to_mcore_to_hf_roundtrip(moe, dtype):
     """hf -> mcore -> hf must return every original tensor bit-for-bit."""
-    with _parallel_context():
+    with _glm_parallel_context():
         _, _, mcore_model, checkpoint, config = _build_parity_models(moe=moe, dtype=dtype)
         exported = _export_to_hf(config, mcore_model)
 
@@ -1127,7 +1132,7 @@ def test_glm5_bridge_hf_to_mcore_to_hf_roundtrip(moe, dtype):
 
 def test_glm5_bridge_roundtrip_preserves_forward_logits():
     """Re-importing an exported checkpoint must reproduce identical logits."""
-    with _parallel_context():
+    with _glm_parallel_context():
         from mcore_bridge.model.register import get_mcore_model
 
         _, _, mcore_model, _, config = _build_parity_models(moe=True)
@@ -1147,7 +1152,7 @@ def test_glm5_bridge_roundtrip_preserves_forward_logits():
 def test_glm5_bridge_roundtrip_keeps_mixed_precision_dtypes():
     """A BF16 model must still export the FP32-only parameters (A_log/dt_bias/mHC base+scale/
     router correction bias/causal conv) as FP32 regardless of params_dtype."""
-    with _parallel_context():
+    with _glm_parallel_context():
         _, _, mcore_model, _, config = _build_parity_models(moe=True, dtype=torch.bfloat16)
         exported = _export_to_hf(config, mcore_model)
         fp32_suffixes = ('A_log', 'dt_bias', 'hc_attn_base', 'hc_attn_scale', 'hc_ffn_base', 'hc_ffn_scale',
@@ -1266,7 +1271,7 @@ def test_glm5_vl_builds_multimodal_model_with_vision_tower():
     from mcore_bridge.model.mm_gpt_model import MultimodalGPTModel
     from mcore_bridge.model.mm_gpts.glm5_next import Glm5NextVit
 
-    with _parallel_context():
+    with _glm_parallel_context():
         _, _, mcore_model, _, config, _ = _build_vl_parity_models()
         assert isinstance(mcore_model, MultimodalGPTModel)
         assert isinstance(mcore_model.visual, Glm5NextVit)
@@ -1275,7 +1280,7 @@ def test_glm5_vl_builds_multimodal_model_with_vision_tower():
 
 def test_glm5_vl_vision_tower_weights_transfer_bit_exactly():
     """The bridge must move visual.* into the mcore vision tower without any drift."""
-    with _parallel_context():
+    with _glm_parallel_context():
         hf_model, _, mcore_model, _, _, hf_config = _build_vl_parity_models()
         pixel_values, grid_thw = _image_inputs(hf_config)[:2]
         with torch.no_grad():
@@ -1288,7 +1293,7 @@ def test_glm5_vl_vision_tower_weights_transfer_bit_exactly():
 
 def test_glm5_vl_image_text_forward_parity():
     """Full image+text forward through MultimodalGPTModel must match the HF VL model."""
-    with _parallel_context():
+    with _glm_parallel_context():
         hf_model, lm_head, mcore_model, _, _, hf_config = _build_vl_parity_models()
         pixel_values, grid_thw, input_ids, position_ids, attention_mask, _ = _image_inputs(hf_config)
         with torch.no_grad():
@@ -1307,7 +1312,7 @@ def test_glm5_vl_image_text_forward_parity():
 
 def test_glm5_vl_image_actually_changes_logits():
     """Negative control: swapping the image must move the logits, otherwise pixels are ignored."""
-    with _parallel_context():
+    with _glm_parallel_context():
         _, _, mcore_model, _, _, hf_config = _build_vl_parity_models()
         pixel_values, grid_thw, input_ids, position_ids, attention_mask, _ = _image_inputs(hf_config)
         with torch.no_grad():
@@ -1324,7 +1329,7 @@ def test_glm5_vl_image_actually_changes_logits():
 
 def test_glm5_vl_bridge_roundtrip_keeps_vision_tensors():
     """hf -> mcore -> hf must return the vision tower too, bit-for-bit."""
-    with _parallel_context():
+    with _glm_parallel_context():
         _, _, mcore_model, checkpoint, config, _ = _build_vl_parity_models()
         exported = _export_to_hf(config, mcore_model)
 
@@ -1339,7 +1344,7 @@ def test_glm5_vl_bridge_roundtrip_keeps_vision_tensors():
 
 def test_glm5_vl_image_text_backward_produces_finite_grads():
     """Image-text training step must reach both the vision tower and the language model."""
-    with _parallel_context():
+    with _glm_parallel_context():
         _, _, mcore_model, _, _, hf_config = _build_vl_parity_models()
         pixel_values, grid_thw, input_ids, position_ids, attention_mask, _ = _image_inputs(hf_config)
         mcore_model.train()
@@ -1364,7 +1369,7 @@ def test_glm5_vl_image_text_backward_produces_finite_grads():
 def test_glm5_vl_image_text_training_step_learns():
     """Repeated image-text batches must drive the loss down and move the vision tower:
     forward, backward, optimizer step, observable weight updates."""
-    with _parallel_context():
+    with _glm_parallel_context():
         _, _, mcore_model, _, _, hf_config = _build_vl_parity_models()
         pixel_values, grid_thw, input_ids, position_ids, attention_mask, _ = _image_inputs(hf_config)
         targets = torch.randint(1, 90, (1, input_ids.shape[1]), device='cuda')
@@ -1398,7 +1403,7 @@ def test_glm5_vl_image_text_training_step_learns():
 def test_glm5_vl_image_text_checkpoint_roundtrip():
     """A VL dist-checkpoint written after training must reload and reproduce logits,
     including visual.*."""
-    with _parallel_context():
+    with _glm_parallel_context():
         _, _, mcore_model, _, config, hf_config = _build_vl_parity_models()
         pixel_values, grid_thw, input_ids, position_ids, attention_mask, _ = _image_inputs(hf_config)
         with torch.no_grad():

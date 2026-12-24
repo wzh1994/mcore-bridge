@@ -8,10 +8,15 @@ import uuid
 from contextlib import contextmanager
 from megatron.core import parallel_state
 from megatron.core.tensor_parallel.random import model_parallel_cuda_manual_seed
+from megatron.core.transformer.multi_token_prediction import MultiTokenPredictionLayerSubmodules
 
 from mcore_bridge.config import ModelConfig
 from mcore_bridge.config.parser import hf_to_mcore_config
 from mcore_bridge.model.register import get_mcore_model
+
+_HAS_SPLIT_MTP = all(hasattr(MultiTokenPredictionLayerSubmodules, field) for field in ('e_proj', 'h_proj'))
+requires_split_mtp = pytest.mark.skipif(
+    not _HAS_SPLIT_MTP, reason='Qwen3.8 MTP requires separate e_proj and h_proj submodules')
 
 
 def _tiny_qwen4exp_config():
@@ -215,6 +220,14 @@ def _export(config, model):
     return out
 
 
+@pytest.mark.skipif(_HAS_SPLIT_MTP, reason='This Core supports separate MTP projections')
+def test_qwen4exp_mtp_rejects_legacy_projection_spec():
+    with _parallel_context():
+        with pytest.raises(NotImplementedError, match=r'Qwen3\.8-Flash-Next MTP requires megatron-core >= 0\.20'):
+            _build(mtp=1)
+
+
+@requires_split_mtp
 def test_qwen4exp_mtp_builds_residual_linear_shared_head():
     """The MTP head uses e_proj/h_proj + joint hnorm + mixer, not a fused eh_proj/final_layernorm."""
     with _parallel_context():
@@ -236,6 +249,7 @@ def test_qwen4exp_mtp_builds_residual_linear_shared_head():
         assert inner.ple is None  # no PLE in the MTP block
 
 
+@requires_split_mtp
 def test_qwen4exp_mtp_bridge_roundtrip_matches_checkpoint_layout():
     """mcore -> hf export matches the real Qwen3.8-Flash-Next mtp.* layout and re-imports bit-exactly."""
     with _parallel_context():
@@ -265,6 +279,7 @@ def test_qwen4exp_mtp_bridge_roundtrip_matches_checkpoint_layout():
                 sd_b[key].cpu(), sd_a[key].cpu(), atol=0, rtol=0, msg=lambda m, k=key: f'{k}: {m}')
 
 
+@requires_split_mtp
 def test_qwen4exp_mtp_forward_backward_flows_grads_to_head():
     """The MTP loss path runs; the head and inner block get gradients (except the non-differentiable indexer)."""
     with _parallel_context():
@@ -297,6 +312,7 @@ def test_mtp_inner_layer_kwargs_are_model_opt_in():
     assert layer._get_inner_layer_kwargs(None, None) == {}
 
 
+@requires_split_mtp
 def test_qwen4exp_shared_mtp_recompute_restores_each_depth_ids(monkeypatch):
     """Checkpoint recompute must replay each shared MTP depth with that depth's rolled IDs."""
     from megatron.core.transformer.multi_token_prediction import MTPLossLoggingHelper

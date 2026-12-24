@@ -123,9 +123,12 @@ def _holder(layer, heads=None):
     )
 
 
-def _native():
-    return pytest.importorskip(
+def _native(*, require_getter=True):
+    native = pytest.importorskip(
         'megatron.core.transformer.experimental_attention_variant.absorbed_mla').AbsorbedMLASelfAttention
+    if require_getter and not hasattr(native, '_get_kv_up_weights'):
+        pytest.skip('this Core revision cannot substitute absorbed MLA projection weights')
+    return native
 
 
 def _loss(k, v):
@@ -135,8 +138,14 @@ def _loss(k, v):
             + torch.einsum('sbhk,hdk->sbhd', latent, v).square().mean())
 
 
-def test_import_wires_the_absorbed_getter():
-    assert getattr(_native(), '_mcore_lora_patched',
+def test_import_wires_the_absorbed_getter_or_guard():
+    native = _native(require_getter=False)
+    if not hasattr(native, '_get_kv_up_weights'):
+        _, lora = _wrap()
+        with pytest.raises(NotImplementedError, match='_get_kv_up_weights'):
+            native.forward(_holder(lora))
+        return
+    assert getattr(native, '_mcore_lora_patched',
                    False), ('importing mcore_bridge must route the absorbed getter through the adapter accessor')
 
 
@@ -402,13 +411,16 @@ def test_lora_bias_is_rejected():
     _, lora = _wrap(lora_bias=True)
     with pytest.raises(NotImplementedError, match='lora_bias'):
         lora.get_weight_for_absorption()
-    with pytest.raises(NotImplementedError, match='lora_bias'):
-        _native()._get_kv_up_weights(_holder(lora))
+    native = _native(require_getter=False)
+    if hasattr(native, '_get_kv_up_weights'):
+        with pytest.raises(NotImplementedError, match='lora_bias'):
+            native._get_kv_up_weights(_holder(lora))
 
 
 def test_import_survives_a_revision_without_the_getter():
     script = ('import megatron.core.transformer.experimental_attention_variant.absorbed_mla as m\n'
-              'delattr(m.AbsorbedMLASelfAttention, "_get_kv_up_weights")\n'
+              'if hasattr(m.AbsorbedMLASelfAttention, "_get_kv_up_weights"):\n'
+              '    delattr(m.AbsorbedMLASelfAttention, "_get_kv_up_weights")\n'
               'import mcore_bridge\n'
               'print("imported", getattr(m.AbsorbedMLASelfAttention, "_mcore_lora_guard", False))\n')
     result = subprocess.run([sys.executable, '-c', script], capture_output=True, text=True)
@@ -509,4 +521,5 @@ def _tp2_worker(rank, init_file):
 @requires_two_gpus
 @requires_nccl
 def test_tp2_column_parallel_absorption_matches_local_shard(tmp_path):
+    _native()  # Check the hook in the parent before spawning workers.
     mp.spawn(_tp2_worker, args=(str(tmp_path / 'lora-absorbed-tp2'), ), nprocs=TP, join=True)
