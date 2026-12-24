@@ -58,6 +58,34 @@ def validate_ple_checkpoint(
                 raise ValueError(f'PLE checkpoint index points to an absent tensor: {key}')
             return handle
 
+        def validate_layer(layer_id):
+            prefix = f'{layers_prefix}.{layer_id - 1}.ple.ple_embedding.'
+            buffers = {}
+            for name, length in (
+                ('layer_multipliers', config.ngram_size),
+                ('ngram_heads_offsets', heads),
+                ('ngram_heads_vocab_sizes', heads),
+            ):
+                key = prefix + name
+                handle = tensor_handle(key)
+                metadata = handle.get_slice(key)
+                if metadata.get_shape() != [length] or metadata.get_dtype() != 'I64':
+                    raise ValueError(f'Invalid PLE hash-buffer shape or dtype: {key}')
+                buffer = handle.get_tensor(key)
+                buffers[name] = buffer
+                manifest[key] = {
+                    'shape': [length],
+                    'dtype': 'I64',
+                    'sha256': hashlib.sha256(buffer.numpy().tobytes()).hexdigest(),
+                }
+            sizes = buffers['ngram_heads_vocab_sizes']
+            offsets = buffers['ngram_heads_offsets']
+            expected_offsets = torch.cat((sizes.new_zeros(1), sizes.cumsum(0)[:-1]))
+            if not bool(torch.all(sizes > 0)) or not torch.equal(offsets, expected_offsets):
+                raise ValueError(f'Invalid PLE hash-table sizes or offsets: {prefix}')
+            total = ((int(sizes.sum()) + divisor - 1) // divisor) * divisor
+            validate_table(prefix, total, parts, head_dim)
+
         def validate_table(prefix, total, parts, head_dim):
             shard_size = (total + parts - 1) // parts
             shard_dtypes = set()
@@ -107,32 +135,7 @@ def validate_ple_checkpoint(
             raise ValueError('Invalid Qwen4-Exp PLE head, shard, or embedding dimensions.')
         head_dim = config.ple_embed_dim // heads
         for layer_id in config.ple_layer_ids:
-            prefix = f'{layers_prefix}.{layer_id - 1}.ple.ple_embedding.'
-            buffers = {}
-            for name, length in (
-                ('layer_multipliers', config.ngram_size),
-                ('ngram_heads_offsets', heads),
-                ('ngram_heads_vocab_sizes', heads),
-            ):
-                key = prefix + name
-                handle = tensor_handle(key)
-                metadata = handle.get_slice(key)
-                if metadata.get_shape() != [length] or metadata.get_dtype() != 'I64':
-                    raise ValueError(f'Invalid PLE hash-buffer shape or dtype: {key}')
-                buffer = handle.get_tensor(key)
-                buffers[name] = buffer
-                manifest[key] = {
-                    'shape': [length],
-                    'dtype': 'I64',
-                    'sha256': hashlib.sha256(buffer.numpy().tobytes()).hexdigest(),
-                }
-            sizes = buffers['ngram_heads_vocab_sizes']
-            offsets = buffers['ngram_heads_offsets']
-            expected_offsets = torch.cat((sizes.new_zeros(1), sizes.cumsum(0)[:-1]))
-            if not bool(torch.all(sizes > 0)) or not torch.equal(offsets, expected_offsets):
-                raise ValueError(f'Invalid PLE hash-table sizes or offsets: {prefix}')
-            total = ((int(sizes.sum()) + divisor - 1) // divisor) * divisor
-            validate_table(prefix, total, parts, head_dim)
+            validate_layer(layer_id)
     # These buffers are deterministic functions of config/seed. Check the local
     # model before loading can overwrite a mismatched hash function from disk.
     for model in models or []:
