@@ -1,4 +1,5 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
+import copy
 import inspect
 import torch
 import torch.nn as nn
@@ -119,6 +120,14 @@ class GatedDeltaNet(_GatedDeltaNet):
         finally:
             if config.linear_decoupled_in_proj:
                 submodules.in_proj = in_proj
+        # GDN uses an ordinary scale even when the surrounding Qwen norms use 1 + gamma.
+        # Switching the flag alone leaves a freshly initialized scale at zero.
+        if config.perform_initialization and getattr(self.out_norm, 'zero_centered_gamma', False):
+            nn.init.ones_(self.out_norm.weight)
+        self.out_norm.zero_centered_gamma = False
+        if hasattr(self.out_norm, 'config'):
+            self.out_norm.config = copy.copy(self.out_norm.config)
+            self.out_norm.config.layernorm_zero_centered_gamma = False
         if not config.linear_decoupled_in_proj:
             return
         self.in_proj_qkvz_dim = self.qk_dim * 2 + self.v_dim * 2
@@ -179,7 +188,7 @@ class GatedDeltaNet(_GatedDeltaNet):
     def forward(
         self,
         hidden_states: torch.Tensor,
-        attention_mask: torch.Tensor,
+        attention_mask: Optional[torch.Tensor] = None,
         key_value_states: Optional[torch.Tensor] = None,
         inference_context: Optional[BaseInferenceContext] = None,
         attention_bias: Optional[torch.Tensor] = None,
@@ -194,7 +203,7 @@ class GatedDeltaNet(_GatedDeltaNet):
 
         Args:
             hidden_states (Tensor): Hidden states.
-            attention_mask (Tensor): Attention mask.
+            attention_mask (Optional[Tensor]): Legacy argument. Core's GDN interface passes sequence boundaries only.
             key_value_states (Optional[Tensor]): Key/value states (for cross attention).
             inference_context (Optional[BaseInferenceContext]): Inference context that manages
                 KV cache.

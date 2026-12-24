@@ -217,6 +217,9 @@ class ModelConfig(TransformerConfig):
 
     # mla
     multi_latent_attention: bool = False
+    # Absorbed MLA reads this on the regular ModelConfig used by DSA models.
+    if 'mla_proj_use_quantization' in MLATransformerConfig.__dataclass_fields__:
+        mla_proj_use_quantization: bool = MLATransformerConfig.mla_proj_use_quantization
     q_lora_rank: Optional[int] = None
     kv_lora_rank: int = 32
     qk_head_dim: int = 128

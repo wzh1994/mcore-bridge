@@ -19,7 +19,6 @@ from megatron.core.transformer.identity_op import IdentityOp
 from megatron.core.transformer.spec_utils import ModuleSpec
 from megatron.core.utils import make_viewless_tensor
 from torch import nn
-from transformers.utils import is_torch_npu_available
 from typing import List, Optional
 
 from mcore_bridge.utils import get_env_args, get_logger
@@ -768,24 +767,3 @@ class Qwen4ExpLoader(ModelLoader):
                 # the backbone layer numbering that Qwen4ExpLayer would otherwise read.
                 sub.mtp_model_layer.module = Qwen4ExpMTPInnerLayer
         return mtp_block_spec
-
-    def build_model(
-        self,
-        pre_process=True,
-        post_process=True,
-        vp_stage: Optional[int] = None,
-    ):
-        model = super().build_model(pre_process, post_process, vp_stage)
-        lm_model = model.language_model if hasattr(model, 'language_model') else model
-        # The GDN out_norm uses ones-style weights, unlike the zero-centered
-        # HC norms, so opt it out of layernorm_zero_centered_gamma.
-        for layer in lm_model.decoder.layers:
-            if hasattr(layer.self_attention, 'out_norm'):
-                out_norm = layer.self_attention.out_norm
-                out_norm.zero_centered_gamma = False
-                if not is_torch_npu_available():
-                    assert hasattr(out_norm, 'zero_centered_gamma')
-                if hasattr(out_norm, 'config'):
-                    out_norm.config = copy.copy(out_norm.config)
-                    out_norm.config.layernorm_zero_centered_gamma = False
-        return model
