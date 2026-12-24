@@ -484,7 +484,8 @@ def test_nemo_speechlm_tp2_sp_roundtrip_forward_backward():
         model, config = _parallel_roundtrip(tp=2, sequence_parallel=True, mtp=mtp)
         _attach_visual(model, config)
         logits = _test_logits(model, requires_grad=True)
-        assert logits.shape == (1, 6, 32)
+        assert logits.shape == (1, 16, 32)
+        assert torch.isfinite(logits).all()
         logits.sum().backward()
         assert model.visual.perception.scale.grad is not None
         if mtp:
@@ -500,7 +501,8 @@ def test_nemo_speechlm_ep2_roundtrip_forward_backward():
         model, config = _parallel_roundtrip(ep=2, mtp=mtp)
         _attach_visual(model, config)
         logits = _test_logits(model, requires_grad=True)
-        assert logits.shape == (1, 6, 32)
+        assert logits.shape == (1, 16, 32)
+        assert torch.isfinite(logits).all()
         logits.sum().backward()
         assert model.visual.perception.scale.grad is not None
         if mtp:
