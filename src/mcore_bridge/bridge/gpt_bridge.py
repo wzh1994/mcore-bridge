@@ -383,12 +383,15 @@ class GPTBridge:
         assert fc1 is not None and fc2 is not None, 'the owning stage must hold the layer when pp=1'
         if self._only_master_rank and not is_master():
             return {}
-        fc1 = fc1.view(num_experts, 2, -1, fc1.shape[-1])
+        # ReLU² experts (Nemotron-H, NeMo SpeechLM) have only an up projection.
+        gated = self.config.gated_linear_unit
+        fc1 = fc1.view(num_experts, 2 if gated else 1, -1, fc1.shape[-1])
         fc2 = fc2.view(num_experts, -1, fc2.shape[-1])
         out = {}
         for expert in range(num_experts):
-            out[f'experts.{expert}.gate_proj.weight'] = fc1[expert, 0]
-            out[f'experts.{expert}.up_proj.weight'] = fc1[expert, 1]
+            if gated:
+                out[f'experts.{expert}.gate_proj.weight'] = fc1[expert, 0]
+            out[f'experts.{expert}.up_proj.weight'] = fc1[expert, -1]
             out[f'experts.{expert}.down_proj.weight'] = fc2[expert]
         return out
 
@@ -431,7 +434,8 @@ class GPTBridge:
         local = torch.concat([getattr(linear, f'weight{i}').data for i in range(num_local)], dim=0)
         if self.etp_size > 1:
             if mg_key == 'linear_fc1':
-                local = local.view(2 * num_local, -1, local.shape[-1])
+                projections = 2 if self.config.gated_linear_unit else 1
+                local = local.view(projections * num_local, -1, local.shape[-1])
             local = self._all_gather_tp(local, 1, is_expert=True)
         local = local.view(num_local, -1, local.shape[-1])
         if grouped:
