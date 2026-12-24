@@ -243,7 +243,9 @@ def test_attach_dspark_freezes_the_draft_stack(single_rank_model_parallel, monke
 
 def test_dspark_attention_sink_and_ring_cache():
     attention = DeepseekV41DSparkAttention.__new__(DeepseekV41DSparkAttention)
-    torch.nn.Module.__init__(attention)
+    # On Core releases without DSv4 attention the base is object. The cache math still runs.
+    if isinstance(attention, torch.nn.Module):
+        torch.nn.Module.__init__(attention)
     attention.window_size = 3
     attention._dspark_window_kv_cache = None
     attention.config = SimpleNamespace(v_head_dim=2)

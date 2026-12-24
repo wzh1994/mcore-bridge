@@ -4,6 +4,7 @@ import copy
 import inspect
 import pytest
 import torch
+from parallel_utils import parallel_context
 
 pytest.importorskip('megatron.core')
 
@@ -176,12 +177,11 @@ def test_topk_router_preserves_mtp_replay_tag():
     from megatron.core.transformer import TransformerConfig
     from megatron.core.transformer.moe.router import TopKRouter as McoreTopKRouter
     from megatron.core.transformer.moe.router_replay import RouterReplay
-    from test_glm5_next import _parallel_context
 
     from mcore_bridge.model.modules.router_replay import MaskedRouterReplay
     from mcore_bridge.model.modules.topk_router import TopKRouter
 
-    with _parallel_context(needs_glm_patch=False):
+    with parallel_context():
         pg = ProcessGroupCollection.use_mpu_process_groups()
         base = dict(
             num_layers=1,
@@ -219,13 +219,12 @@ def test_forked_transformer_layer_and_te_graph_registration():
     from megatron.core.process_groups_config import ProcessGroupCollection
     from megatron.core.transformer.spec_utils import ModuleSpec
     from megatron.core.transformer.transformer_layer import TransformerLayer as McoreTransformerLayer
-    from test_glm5_next import _parallel_context
 
     from mcore_bridge.config import ModelConfig
     from mcore_bridge.model.gpts.glm4 import Glm4MLP
     from mcore_bridge.model.modules.transformer_layer import TransformerLayer
 
-    with _parallel_context(needs_glm_patch=False):
+    with parallel_context():
         pg = ProcessGroupCollection.use_mpu_process_groups()
         submodules = copy.deepcopy(get_gpt_layer_with_transformer_engine_spec().submodules)
         mlp_spec = submodules.mlp
@@ -289,7 +288,6 @@ def test_v41_unavailable_without_callable_stack_spec():
 
 def test_cp_partition_mode_mirrors_to_attention_cp_layout():
     from megatron.core.transformer import TransformerConfig
-    from test_glm5_next import _parallel_context
 
     from mcore_bridge.config import ModelConfig
 
@@ -307,7 +305,12 @@ def test_cp_partition_mode_mirrors_to_attention_cp_layout():
         llm_model_type='glm4',
         mcore_model_type='glm4',
     )
-    with _parallel_context(needs_glm_patch=False):
+    with parallel_context():
+        if 'attention_cp_layout' not in TransformerConfig.__dataclass_fields__:
+            assert ModelConfig(**base).cp_partition_mode == 'zigzag'
+            with pytest.raises(ValueError, match='older cores only support zigzag'):
+                ModelConfig(**base, cp_partition_mode='contiguous')
+            return
         cfg = ModelConfig(**base, cp_partition_mode='contiguous')
         if 'attention_cp_layout' in TransformerConfig.__dataclass_fields__:
             assert cfg.attention_cp_layout == 'contiguous'
