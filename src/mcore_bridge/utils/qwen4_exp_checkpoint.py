@@ -43,6 +43,12 @@ def validate_ple_checkpoint(
         with safe_open(model_dir / 'model.safetensors', framework='pt', device='cpu') as handle:
             weight_map = dict.fromkeys(handle.keys(), 'model.safetensors')
 
+    heads = (config.ngram_size - 1) * config.heads_per_ngram
+    parts = config.split_ngram_parts
+    divisor = config.make_ngram_vocab_size_divisible_by
+    if heads <= 0 or parts <= 0 or divisor <= 0 or config.ple_embed_dim % heads:
+        raise ValueError('Invalid Qwen4-Exp PLE head, shard, or embedding dimensions.')
+    head_dim = config.ple_embed_dim // heads
     manifest = {}
     with ExitStack() as stack:
         files = {}
@@ -128,12 +134,6 @@ def validate_ple_checkpoint(
                                    embedding.host_table.shape[-1])
             return manifest
 
-        heads = (config.ngram_size - 1) * config.heads_per_ngram
-        parts = config.split_ngram_parts
-        divisor = config.make_ngram_vocab_size_divisible_by
-        if heads <= 0 or parts <= 0 or divisor <= 0 or config.ple_embed_dim % heads:
-            raise ValueError('Invalid Qwen4-Exp PLE head, shard, or embedding dimensions.')
-        head_dim = config.ple_embed_dim // heads
         for layer_id in config.ple_layer_ids:
             validate_layer(layer_id)
     # These buffers are deterministic functions of config/seed. Check the local
