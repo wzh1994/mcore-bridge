@@ -4,7 +4,6 @@ import copy
 import inspect
 import pytest
 import torch
-from parallel_utils import parallel_context
 
 pytest.importorskip('megatron.core')
 
@@ -126,6 +125,15 @@ def test_glm5_rejects_megatron_dev_tree(monkeypatch):
         require_glm5_hybrid()
 
 
+def test_gdn_accepts_calls_with_and_without_attention_mask():
+    from mcore_bridge.model.modules.gated_delta_net import GatedDeltaNet
+
+    forward = inspect.signature(GatedDeltaNet.forward)
+    hidden_states = torch.empty(1, 1, 8)
+    forward.bind(None, hidden_states, attention_mask=None)
+    forward.bind(None, hidden_states, inference_context=None, packed_seq_params=None)
+
+
 def test_masked_router_replay_uses_call_topk_idx_only_for_replay():
     from megatron.core.transformer.moe.router_replay import RouterReplay, RouterReplayAction
 
@@ -177,11 +185,12 @@ def test_topk_router_preserves_mtp_replay_tag():
     from megatron.core.transformer import TransformerConfig
     from megatron.core.transformer.moe.router import TopKRouter as McoreTopKRouter
     from megatron.core.transformer.moe.router_replay import RouterReplay
+    from test_glm5_next import _parallel_context
 
     from mcore_bridge.model.modules.router_replay import MaskedRouterReplay
     from mcore_bridge.model.modules.topk_router import TopKRouter
 
-    with parallel_context():
+    with _parallel_context(needs_glm_patch=False):
         pg = ProcessGroupCollection.use_mpu_process_groups()
         base = dict(
             num_layers=1,
@@ -219,12 +228,13 @@ def test_forked_transformer_layer_and_te_graph_registration():
     from megatron.core.process_groups_config import ProcessGroupCollection
     from megatron.core.transformer.spec_utils import ModuleSpec
     from megatron.core.transformer.transformer_layer import TransformerLayer as McoreTransformerLayer
+    from test_glm5_next import _parallel_context
 
     from mcore_bridge.config import ModelConfig
     from mcore_bridge.model.gpts.glm4 import Glm4MLP
     from mcore_bridge.model.modules.transformer_layer import TransformerLayer
 
-    with parallel_context():
+    with _parallel_context(needs_glm_patch=False):
         pg = ProcessGroupCollection.use_mpu_process_groups()
         submodules = copy.deepcopy(get_gpt_layer_with_transformer_engine_spec().submodules)
         mlp_spec = submodules.mlp
@@ -290,6 +300,7 @@ def test_v41_unavailable_without_callable_stack_spec():
 
 def test_cp_partition_mode_matches_core_layout_semantics():
     from megatron.core.transformer import TransformerConfig
+    from test_glm5_next import _parallel_context
 
     from mcore_bridge.config import ModelConfig
 
@@ -307,17 +318,12 @@ def test_cp_partition_mode_matches_core_layout_semantics():
         llm_model_type='glm4',
         mcore_model_type='glm4',
     )
-    with parallel_context():
-        fields = TransformerConfig.__dataclass_fields__
-        assert ModelConfig(**base).cp_partition_mode == 'zigzag'
-        if 'attention_cp_layout' not in fields:
-            with pytest.raises(ValueError, match='older cores only support zigzag'):
-                ModelConfig(**base, cp_partition_mode='contiguous')
-            return
+    with _parallel_context(needs_glm_patch=False):
         cfg = ModelConfig(**base, cp_partition_mode='contiguous')
+        assert ModelConfig(**base).cp_partition_mode == 'zigzag'
         assert cfg.cp_partition_mode == 'contiguous'
         canonical = ModelConfig(**base, attention_cp_layout='contiguous')
-        if 'global_cp_layout' in fields:
+        if 'global_cp_layout' in TransformerConfig.__dataclass_fields__:
             assert cfg.global_cp_layout == 'contiguous'
             assert cfg.attention_cp_layout == 'zigzag'
             assert canonical.cp_partition_mode == canonical.global_cp_layout == 'zigzag'

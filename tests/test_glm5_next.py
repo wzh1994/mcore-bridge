@@ -8,10 +8,11 @@ import statistics
 import tempfile
 import torch
 import torch.nn.functional as F
+import uuid
 from contextlib import contextmanager
 from megatron.core import parallel_state
 from megatron.core.packed_seq_params import PackedSeqParams
-from parallel_utils import parallel_context
+from megatron.core.tensor_parallel.random import model_parallel_cuda_manual_seed
 from types import SimpleNamespace
 
 from mcore_bridge.config import ModelConfig
@@ -185,10 +186,51 @@ def _glm_numerical_patch_installed() -> bool:
     return not is_dev_tree(root) and is_applied(root)
 
 
-def _parallel_context(tp=1, pp=1, ep=1, cp=1):
-    if not _glm_numerical_patch_installed():
+@contextmanager
+def _parallel_context(tp=1, pp=1, ep=1, cp=1, needs_glm_patch=True):
+    # GLM-5.3 is supported only on megatron-core 0.21 with the packaged patch applied.
+    if needs_glm_patch and not _glm_numerical_patch_installed():
         pytest.skip(_GLM_PATCH_REASON)
-    return parallel_context(tp=tp, pp=pp, ep=ep, cp=cp)
+    if not torch.cuda.is_available():
+        pytest.skip('CUDA is required')
+    world_size = int(os.environ.get('WORLD_SIZE', '1'))
+    expected_world_size = tp * pp * cp * ep
+    if world_size != expected_world_size:
+        pytest.skip(f'requires world size {expected_world_size}')
+    local_rank = int(os.environ.get('LOCAL_RANK', '0'))
+    torch.cuda.set_device(local_rank)
+    if world_size == 1:
+        init_method = f'file:///tmp/glm5-next-{uuid.uuid4().hex}'
+        torch.distributed.init_process_group('nccl', init_method=init_method, rank=0, world_size=1)
+    elif not torch.distributed.is_initialized():
+        # Distributed cases share the default group so a stale Gloo address is not reused from the
+        # env:// rendezvous.
+        torch.distributed.init_process_group('nccl')
+    # The teardown covers the setup as well: a failure in initialize_model_parallel used to leave
+    # the default group behind, so every later init raised "process group twice".
+    try:
+        parallel_state.initialize_model_parallel(
+            tensor_model_parallel_size=tp,
+            pipeline_model_parallel_size=pp,
+            expert_model_parallel_size=ep,
+            expert_tensor_parallel_size=1,
+            context_parallel_size=cp,
+        )
+        from megatron.core.process_groups_config import ProcessGroupCollection
+        pg = ProcessGroupCollection.use_mpu_process_groups()
+        assert pg.tp.size() == tp and pg.pp.size() == pp and pg.ep.size() == ep
+        assert pg.cp.size() == parallel_state.get_context_parallel_world_size() == cp
+        model_parallel_cuda_manual_seed(123)
+        yield
+    finally:
+        if parallel_state.model_parallel_is_initialized():
+            if world_size > 1:
+                torch.distributed.barrier()
+            parallel_state.destroy_model_parallel()
+        from mcore_bridge.bridge import gpt_bridge
+        gpt_bridge.EP_PP_GROUP = gpt_bridge.EP_PP_RANK = gpt_bridge.EP_PP_SIZE = None
+        if world_size == 1 and torch.distributed.is_initialized():
+            torch.distributed.destroy_process_group()
 
 
 class _LazyTensor:
@@ -329,7 +371,7 @@ def test_glm5_config_wires_the_glm_guard(monkeypatch):
     calls = []
     monkeypatch.setattr(glm5_next, 'require_glm5_hybrid', lambda: calls.append(True))
 
-    with parallel_context():
+    with _parallel_context(needs_glm_patch=False):
         config = _mcore_config(_tiny_glm_config(moe=True))
 
         assert calls == [True]
@@ -450,12 +492,10 @@ def test_glm5_rejects_inference_contexts():
     from mcore_bridge.model.mm_gpts.glm5_next import Glm5NextHybridModel
 
     model = object.__new__(Glm5NextHybridModel)
-    if isinstance(model, torch.nn.Module):
-        torch.nn.Module.__init__(model)
-        model.config = SimpleNamespace(cuda_graph_impl='none')
-    else:
-        # The fallback base on Core releases without HybridModel has no Module.__call__.
-        model = model.forward
+    torch.nn.Module.__init__(model)
+    # MegatronModule.__call__ reads self.config.cuda_graph_impl first to decide on TE cudagraphs, so a
+    # bare instance needs a config, otherwise it never reaches the inference guard inside forward.
+    model.config = SimpleNamespace(cuda_graph_impl='none')
     input_ids = torch.zeros(1, 1, dtype=torch.long)
     position_ids = torch.zeros(1, 1, dtype=torch.long)
     with pytest.raises(NotImplementedError, match='inference'):

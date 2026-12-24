@@ -1,5 +1,4 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
-import copy
 import inspect
 import torch
 import torch.nn as nn
@@ -120,14 +119,6 @@ class GatedDeltaNet(_GatedDeltaNet):
         finally:
             if config.linear_decoupled_in_proj:
                 submodules.in_proj = in_proj
-        # GDN uses an ordinary scale even when the surrounding Qwen norms use 1 + gamma.
-        # Switching the flag alone leaves a freshly initialized scale at zero.
-        if config.perform_initialization and getattr(self.out_norm, 'zero_centered_gamma', False):
-            nn.init.ones_(self.out_norm.weight)
-        self.out_norm.zero_centered_gamma = False
-        if hasattr(self.out_norm, 'config'):
-            self.out_norm.config = copy.copy(self.out_norm.config)
-            self.out_norm.config.layernorm_zero_centered_gamma = False
         if not config.linear_decoupled_in_proj:
             return
         self.in_proj_qkvz_dim = self.qk_dim * 2 + self.v_dim * 2

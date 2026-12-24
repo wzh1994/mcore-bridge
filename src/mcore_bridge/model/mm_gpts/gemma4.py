@@ -83,9 +83,7 @@ class Gemma4Vit(HuggingFaceVit):
 
     def prepare_language_model(self, hf_config: PretrainedConfig):
         self.register_buffer(
-            'embed_scale',
-            torch.tensor(hf_config.text_config.hidden_size**0.5).to(hf_config.torch_dtype),
-            persistent=False)
+            'embed_scale', torch.tensor(hf_config.hidden_size**0.5).to(hf_config.torch_dtype), persistent=False)
 
     def get_inputs_embeds_language_model(self, inputs_embeds, **kwargs):
         inputs_embeds = inputs_embeds * self.embed_scale.to(inputs_embeds.dtype)
@@ -492,7 +490,7 @@ class Gemma4Bridge(MultimodalGPTBridge):
     def __init__(self, config: ModelConfig):
         super().__init__(config)
         self.text_config = config.hf_config.text_config
-        self.hidden_size_per_layer_input = getattr(self.text_config, 'hidden_size_per_layer_input', 0)
+        self.hidden_size_per_layer_input = self.text_config.hidden_size_per_layer_input
 
     def _set_qk_layernorm(self, mg_attn, hf_state_dict, to_mcore, **kwargs):
         layer_idx = kwargs['layer_idx']
@@ -535,7 +533,7 @@ class Gemma4Bridge(MultimodalGPTBridge):
         hf_state_dict.update(self._set_mlp_state(mg_mlp, hf_state_dict, f'{self.hf_mlp_prefix}.', layer_idx, to_mcore))
         self._set_state_dict(mg_layer, 'mlp.linear_fc1.layer_norm_weight', hf_state_dict,
                              'pre_feedforward_layernorm.weight', to_mcore)
-        if getattr(self.text_config, 'enable_moe_block', False):
+        if self.text_config.enable_moe_block:
             mg_experts = None if mg_layer is None else mg_layer.experts_mlp
             hf_state_dict.update(self._set_moe_state(mg_experts, hf_state_dict, '', layer_idx, to_mcore, is_mtp=is_mtp))
         return hf_state_dict
@@ -554,7 +552,7 @@ class Gemma4Bridge(MultimodalGPTBridge):
             for key in ['per_layer_input_gate', 'per_layer_projection', 'post_per_layer_input_norm']:
                 self._set_state_dict(mg_layer, f'{key}.weight', hf_state_dict, f'{key}.weight', to_mcore)
         self._set_state_dict(mg_layer, 'layer_scalar', hf_state_dict, 'layer_scalar', to_mcore)
-        if getattr(self.text_config, 'enable_moe_block', False):
+        if self.text_config.enable_moe_block:
             for key in ['post_feedforward_layernorm_1', 'post_feedforward_layernorm_2']:
                 self._set_state_dict(mg_layer, f'{key}.weight', hf_state_dict, f'{key}.weight', to_mcore)
             self._set_state_dict(mg_layer, 'experts_mlp.pre_feedforward_layernorm_2.weight', hf_state_dict,
@@ -595,7 +593,7 @@ class Gemma4TextGPTModel(GPTModel):
         self.text_config = text_config
         self.num_kv_shared_layers = getattr(text_config, 'num_kv_shared_layers', 0)
         self.unique_layer_types = set(text_config.layer_types)
-        self.hidden_size_per_layer_input = getattr(text_config, 'hidden_size_per_layer_input', 0)
+        self.hidden_size_per_layer_input = text_config.hidden_size_per_layer_input
         self.final_logit_softcapping = text_config.final_logit_softcapping
         if self.hidden_size_per_layer_input and self.pre_process:
             total_dim = self.config.num_layers * self.hidden_size_per_layer_input
@@ -782,7 +780,7 @@ class Gemma4TransformerLayer(TransformerLayer):
         super().__init__(config, submodules, *args, **kwargs)
         text_config = config.hf_config.text_config
         self.layer_type = text_config.layer_types[self.layer_number - 1]
-        self.enable_moe_block = getattr(text_config, 'enable_moe_block', False)
+        self.enable_moe_block = text_config.enable_moe_block
         if self.enable_moe_block:
             self.experts_mlp = self._build_mlp(submodules.experts_mlp)
         hidden_size = self.config.hidden_size
@@ -793,7 +791,7 @@ class Gemma4TransformerLayer(TransformerLayer):
 
         self.register_buffer('layer_scalar', torch.ones(1))
 
-        self.hidden_size_per_layer_input = getattr(text_config, 'hidden_size_per_layer_input', 0)
+        self.hidden_size_per_layer_input = text_config.hidden_size_per_layer_input
         if self.hidden_size_per_layer_input:
             from transformers.activations import ACT2FN
             self.act_fn = ACT2FN[text_config.hidden_activation]
