@@ -272,7 +272,7 @@ def test_forked_transformer_layer_and_te_graph_registration():
         assert te_layer._te_cuda_graph_pair_link is None
 
 
-def test_v41_unavailable_without_callable_stack_spec():
+def test_v41_registration_requires_native_stack_or_text_backend():
     from megatron.core.models.hybrid import hybrid_layer_specs
     from megatron.core.transformer.spec_utils import ModuleSpec
 
@@ -284,7 +284,15 @@ def test_v41_unavailable_without_callable_stack_spec():
         callable(spec) and not isinstance(spec, ModuleSpec)
         and getattr(deepseek_v41, 'HyperConnectionHybridLayer', None) is not None)
     assert deepseek_v41._HYBRID_MODEL_AVAILABLE is usable
-    assert ('deepseek_v41' in register.MODEL_MAPPING) is usable
+    meta = register.MODEL_MAPPING.get('deepseek_v41')
+    if usable:
+        assert meta.loader is deepseek_v41.DeepseekV41Loader
+        assert deepseek_v41.text_backend is None
+    elif deepseek_v41.text_backend is not None:
+        assert meta.loader is deepseek_v41.text_backend.DeepseekV41TextLoader
+        assert meta.visual_cls is None
+    else:
+        assert meta is None
     if not usable:
         assert deepseek_v41.hybrid_dsv4_stack_spec is None
 

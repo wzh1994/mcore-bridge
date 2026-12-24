@@ -9,10 +9,12 @@ import torch.nn.functional as F
 import transformer_engine
 from contextlib import contextmanager
 from dataclasses import dataclass
+from megatron.core import __version__ as core_version
 from megatron.core import mpu, parallel_state
 from megatron.core.models.common.embeddings.rotary_pos_embedding import RotaryEmbedding
 from megatron.core.tensor_parallel.layers import VocabParallelEmbedding
 from megatron.core.transformer.module import MegatronModule
+from packaging.version import Version
 from transformers.utils import is_torch_npu_available
 
 try:
@@ -1730,6 +1732,23 @@ class DeepseekV41Bridge(DeepseekV4Bridge):
         return hf_state_dict
 
 
+def _get_text_backend():
+    # Native stacks support vision and distributed models. Prefer them when available.
+    if _HYBRID_MODEL_AVAILABLE or Version(core_version).public != '0.22.0':
+        return None
+    try:
+        from . import deepseek_v41_text
+    except ImportError as error:
+        # Bridge dependencies are optional for the other models.
+        if (error.name or '').startswith('mcore_bridge'):
+            raise
+        import logging
+        logging.getLogger(__name__).warning('DeepSeek V4.1 text backend unavailable: %s', error)
+        return None
+    return deepseek_v41_text
+
+
+text_backend = _get_text_backend()
 if _HYBRID_MODEL_AVAILABLE:
     register_model(
         ModelMeta(
@@ -1739,4 +1758,12 @@ if _HYBRID_MODEL_AVAILABLE:
             visual_cls=DeepseekV41Vision,
             loader=DeepseekV41Loader,
             config_cls=MLAModelConfig,
+        ))
+elif text_backend is not None:
+    register_model(
+        ModelMeta(
+            ModelType.deepseek_v41,
+            ['deepseek_v41'],
+            bridge_cls=text_backend.DeepseekV41TextBridge,
+            loader=text_backend.DeepseekV41TextLoader,
         ))

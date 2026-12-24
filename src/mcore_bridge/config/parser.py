@@ -217,6 +217,11 @@ def _get_tie_word_embeddings(config_dict):
 
 
 def hf_to_mcore_config(hf_config: PretrainedConfig) -> Dict[str, Any]:
+    if getattr(hf_config, 'model_type', None) == 'deepseek_v41':
+        from mcore_bridge.model.mm_gpts.deepseek_v41 import text_backend
+        if text_backend is not None:
+            return text_backend.text_config_fields(hf_config)
+
     res = _convert_config(hf_config)
     if hf_config.name_or_path:
         # fix Qwen3-Omni

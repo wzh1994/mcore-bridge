@@ -117,6 +117,13 @@ Recommended Runtime Environment:
 | peft         | >=0.11,<0.20 |             |      LoRA          |
 
 
+DeepSeek V4.1 uses the native hybrid stack when available. For the single-rank text backend,
+install Megatron-LM with its bundled Bridge, for example
+`pip install 'megatron-core[bridge] @ git+https://github.com/NVIDIA/Megatron-LM.git@3ee1c1cdf3fb2af8685c5bcf9cc9b2f93671455b'`.
+Use a clean environment to avoid sharing the `megatron.bridge` namespace with a standalone install.
+Set `language_model_only=True` and disable MTP. This backend dequantizes mixed-storage checkpoints for
+BF16 training, freezes Engram tables and uses the original checkpoint for export. Fake QAT requires the native stack.
+
 ## ✨ Model List
 
 The following is the list of models supported by MCore-Bridge:
